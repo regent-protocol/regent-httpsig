@@ -254,8 +254,9 @@ app.add_middleware(
 ```
 
 The only thing the library cannot do for you is pricing (`price_fn`) — that
-is your domain. First known implementation of the draft; running in
-production on [get4agent.com](https://get4agent.com).
+is your domain. The budgets draft lists regent-httpsig among its
+implementations in progress
+([draft-hardt-aauth-budgets-00 §22.1](https://datatracker.ietf.org/doc/html/draft-hardt-aauth-budgets-00#section-22.1)).
 
 **The August 20 additions** are covered too:
 
