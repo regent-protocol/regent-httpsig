@@ -540,6 +540,35 @@ async def test_the_stale_copy_has_a_limit(monkeypatch) -> None:
     await client.aclose()
 
 
+async def test_the_stale_copy_ends_with_its_allowance_not_the_negative_cache(monkeypatch) -> None:
+    """A long negative_cache_ttl does not stretch the stale allowance: the copy
+    stops being served at fetched + cache_ttl + wba_max_stale_seconds, also
+    when the answer comes from a cached negative entry."""
+    bot = Bot()
+    answer = {"status": 200}
+    clock = [1000.0]
+    monkeypatch.setattr(verify_mod, "_monotonic", lambda: clock[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(answer["status"], json=bot.directory())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = HttpsigVerifier(HttpsigConfig(insecure_hosts=frozenset({"bot.example"}),
+                                             cache_ttl=10, negative_cache_ttl=1000,
+                                             wba_max_stale_seconds=60),
+                               http_client=client)
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    answer["status"] = 503
+    clock[0] = 1011  # refetch fails: stale served, negative entry until 2011
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    clock[0] = 1069  # a negative-cache hit, still inside the allowance
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    for t in (1070, 1500):  # still a negative-cache hit, but past the allowance
+        clock[0] = t
+        _error(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    await client.aclose()
+
+
 def _aauth_issuer_over_http(monkeypatch, answer: dict[str, Any]):
     """An AAuth issuer served through a mock transport (so the cache is real)."""
     import jwt as pyjwt

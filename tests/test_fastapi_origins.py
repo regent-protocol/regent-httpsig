@@ -30,12 +30,12 @@ PS = "https://ps.example"
 ORIGIN = "https://api.example"
 
 
-def _setup(monkeypatch: pytest.MonkeyPatch) -> tuple[ServerSigner, HttpsigVerifier, list[str]]:
+def _setup(monkeypatch: pytest.MonkeyPatch, origins: frozenset[str] = frozenset({ORIGIN}),
+           ) -> tuple[ServerSigner, HttpsigVerifier, list[str]]:
     ps = ServerSigner(seed=generate_seed(), server_id=PS, dwk="aauth-person.json")
     docs = {f"{PS}/.well-known/aauth-person.json": {"issuer": PS, "jwks_uri": f"{PS}/j"},
             f"{PS}/j": ps.jwks()}
-    verifier = HttpsigVerifier(HttpsigConfig(trusted_ps={PS: ""},
-                                             public_origins=frozenset({ORIGIN})))
+    verifier = HttpsigVerifier(HttpsigConfig(trusted_ps={PS: ""}, public_origins=origins))
 
     async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return docs.get(url)
@@ -96,3 +96,26 @@ def test_usage_endpoint_example_honours_public_origins(monkeypatch) -> None:
     assert foreign.headers["Signature-Error"] == "error=invalid_signature"
     assert seen == [f"{ORIGIN}/usage"]
 
+
+def test_scheme_is_chosen_when_both_http_and_https_are_configured(monkeypatch) -> None:
+    """One host under both schemes: X-Forwarded-Proto picks, else https."""
+    ps, verifier, seen = _setup(monkeypatch, frozenset({"https://api.example",
+                                                        "http://api.example"}))
+    app = FastAPI()
+    attach(app, verifier)
+
+    @app.post("/revoke")
+    async def revoke(sig: VerifiedSignature = RequiredServerSignatureDep) -> dict[str, str]:
+        return {"server": sig.agent}
+
+    client = TestClient(app)
+    body = b"{}"
+    for proto, expected in (("https", "https://api.example/revoke"),
+                            ("http", "http://api.example/revoke"),
+                            (None, "https://api.example/revoke")):
+        headers = ps.sign("POST", expected, body=body)
+        extra = {"X-Forwarded-Proto": proto} if proto else {}
+        r = client.post("/revoke", headers={**headers, **extra, "Host": "api.example"},
+                        content=body)
+        assert r.status_code == 200, (proto, r.text)
+        assert seen[-1] == expected

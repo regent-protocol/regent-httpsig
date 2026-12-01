@@ -114,8 +114,11 @@ def _public_url(request: Request, origins: frozenset[str] = frozenset()) -> str 
             matches.append(mine)
     if not matches:
         return None
-    # The same host under http and https: the forwarded scheme picks, else https.
-    matches.sort(key=lambda m: (m[0] != scheme.lower(), m[0] != "https", m[2]))
+    # The same host under http and https: X-Forwarded-Proto picks, else https —
+    # never the connection's own scheme, which behind a TLS-terminating proxy
+    # is plain http whatever the client used.
+    forwarded = (request.headers.get("x-forwarded-proto") or "").strip().lower()
+    matches.sort(key=lambda m: (m[0] != forwarded, m[0] != "https", m[2]))
     return f"{matches[0][2]}{path}{query}"
 
 
