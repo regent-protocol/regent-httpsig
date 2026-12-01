@@ -58,7 +58,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from http_message_signatures import HTTPMessageVerifier  # type: ignore[attr-defined]
 
 from regent_httpsig.config import HttpsigConfig
-from regent_httpsig.jwk import jwk_thumbprint, load_ed25519_jwk
+from regent_httpsig.jwk import check_jwk_members, jwk_thumbprint, load_ed25519_jwk
 from regent_httpsig.netguard import NotPublicURL, assert_public_url
 from regent_httpsig.replay import ReplayGuard
 from regent_httpsig.sfv import (
@@ -275,6 +275,28 @@ def _keys_from_jwks(doc: dict[str, Any]) -> dict[str, Ed25519PublicKey]:
     return keys
 
 
+def _wba_select(doc: dict[str, Any], keyid: str) -> tuple[str, Ed25519PublicKey] | None:
+    """The directory key a Web Bot Auth ``keyid`` names → ``(thumbprint, key)``.
+
+    -01 §5.2 makes keyid the key's thumbprint, and §5.5 has the verifier match
+    it against ``kid``, which at the well-known URI MUST be that thumbprint.
+    Deployed directories do not all follow that (Google-Agent's kids are short
+    labels), so a thumbprint match comes first and a ``kid`` match second. The
+    lookup stays within this one directory, and the thumbprint — never the
+    label — is what the caller reports."""
+    keys = _keys_from_jwks(doc)
+    if keyid in keys:
+        return keyid, keys[keyid]
+    for jwk in list(doc.get("keys") or [])[:10]:
+        if isinstance(jwk, dict) and jwk.get("kid") == keyid:
+            try:
+                thumbprint = jwk_thumbprint(jwk)
+            except Exception:  # noqa: BLE001
+                return None
+            return (thumbprint, keys[thumbprint]) if thumbprint in keys else None
+    return None
+
+
 class _Refused(Exception):
     """Internal: carries a VerificationError out of the AAuth path."""
 
@@ -301,6 +323,7 @@ def _load_public_key(jwk: dict[str, Any]) -> tuple[Any, Any]:
     if jwk.get("kty") != kty or (crv is not None and jwk.get("crv") != crv):
         raise _refuse("invalid_key", f"key type disagrees with alg {alg}")
     try:
+        check_jwk_members(jwk)  # canonical base64url only: one key, one keyid
         if alg == "Ed25519":
             key: Any = load_ed25519_jwk(jwk)
         else:
@@ -530,9 +553,10 @@ class HttpsigVerifier:
         directory = await self._fetch_json(fetch_url)
         if not directory:
             raise _refuse("invalid_signature", f"key directory {fetch_url} is unavailable")
-        key = _keys_from_jwks(directory).get(keyid)
-        if key is None:
+        selected = _wba_select(directory, keyid)
+        if selected is None:
             raise _refuse("invalid_signature", f"keyid {keyid[:16]}… is not in {fetch_url}")
+        keyid, key = selected  # from here on keyid is the thumbprint of the key
         base = await self._verify_pop(method, url, headers, label, key, ED25519,
                                       "Web Bot Auth signature failed", tag=WBA_TAG)
         await self._check_replay(WBA_TAG, keyid, base, self._valid_until(params, wba=True))
@@ -820,6 +844,7 @@ class HttpsigVerifier:
             raise _refuse("unsupported_algorithm", f"issuer key alg {key_alg!r} is not {alg}",
                           accept_algs=AAUTH_ACCEPT_ALGS)
         try:
+            check_jwk_members(issuer_jwk)
             if key_alg in (None, "EdDSA") or alg == "Ed25519":
                 issuer_key: Any = load_ed25519_jwk(issuer_jwk)
             else:
