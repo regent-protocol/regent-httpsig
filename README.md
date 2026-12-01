@@ -320,6 +320,11 @@ request chooses its `Signature-Agent`. regent-httpsig ships with the guard rails
 - **Attribution by coverage.** A Web Bot Auth signature is attributed only to the
   `Signature-Agent` member it covers, never to "the first member", and a member with
   parameters or a URL with userinfo is not used.
+- **One header, one value.** The header mapping is normalised once, before anything reads it,
+  so the verifier's checks and the RFC 9421 library read the same value. A request in which a
+  field the verification depends on (`Signature`, `Signature-Input`, `Signature-Agent`,
+  `Signature-Key`, the body fields, `Host`, any covered field) arrives under two spellings, as
+  a case-preserving mapping can deliver, is refused.
 - **A valid signature proves key possession — not trustworthiness, authorization, consent or
   freshness** ([above](#what-a-valid-signature-proves-and-what-it-does-not)).
   `VerifiedSignature.trusted` reflects only your configured allow-list; deciding *whether to

@@ -49,6 +49,15 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   instead of one generic `invalid_signature`.
 - **Directories and metadata must answer `200`** exactly; 0.7 accepted any
   2xx.
+- **A header under two spellings is refused** when the verification depends
+  on it (the signature fields, `Content-Digest`, `Content-Type`,
+  `Content-Length`, `Transfer-Encoding`, `Host`, any covered field). The
+  mapping is normalised once, so the verifier's checks and the RFC 9421
+  library read the same value. 0.7 read the first spelling in its own checks
+  and the upstream library the last: with a case-preserving mapping an
+  expired signature passed, required components were bypassed, and a
+  signature was attributed to another origin. The AAuth path had the same
+  hole since 0.7.0.
 - **Key members must be canonical base64url** (URL-safe alphabet, no
   padding, zero unused bits, exact size; RSA in minimal octets): Web Bot
   Auth directory keys spelled otherwise are skipped, AAuth possession,

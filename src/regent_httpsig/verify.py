@@ -402,11 +402,11 @@ class HttpsigVerifier:
         covered (-11); on the Web Bot Auth path ``content-digest`` must be
         covered when ``wba_required_components`` lists it. Whenever a covered
         ``Content-Digest`` and the body are both present, the digest must match."""
-        hdrs = {str(k): str(v) for k, v in headers.items()}
-        if not any(k.lower() == "signature" for k in hdrs):
+        if not any(str(k).lower() == "signature" for k in headers):
             return None
         try:
-            if any(k.lower() == "signature-key" for k in hdrs):
+            hdrs = _normalize_headers(headers)
+            if "signature-key" in hdrs:
                 return await self._verify_signature_key(method, url, hdrs, body)
             result = await self._verify_web_bot_auth(method, url, hdrs, body)
             logger.info("httpsig verified scheme=%s agent=%s keyid=%s trusted=%s",
@@ -428,8 +428,8 @@ class HttpsigVerifier:
         identified by ``id``; ``trusted`` says whether it is a configured PS.
         Unlike :meth:`verify`, a server missing from ``trusted_ps`` is verified
         too (``trusted=False``) — the endpoint decides whether to accept it."""
-        hdrs = {str(k): str(v) for k, v in headers.items()}
         try:
+            hdrs = _normalize_headers(headers)
             members = parse_signature_key(_header(hdrs, "signature-key"))
             if not members:
                 raise _refuse("invalid_signature", "Signature-Key header missing or malformed")
@@ -974,6 +974,43 @@ class HttpsigVerifier:
             label=label,
             claims={"iss": server_id, "dwk": dwk, "kid": kid},
         )
+
+
+# Fields the verification itself reads; any covered field is added per request.
+_VERIFICATION_FIELDS = frozenset({
+    "signature", "signature-input", "signature-agent", "signature-key",
+    "content-digest", "content-type", "content-length", "transfer-encoding", "host",
+})
+
+
+def _normalize_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """The request's header mapping as ONE lowercase name per field — built once,
+    before anything reads it, so the verifier's own checks and the RFC 9421
+    library read the same single value.
+
+    A case-preserving mapping can carry ``Signature-Input`` and
+    ``signature-input`` side by side; read first-match by one reader and
+    last-match by the other, that let the checks judge one value while the
+    math verified another. A field the verification depends on (the signature
+    fields, the body fields, ``host``, and every field a signature covers) that
+    arrives under two spellings is refused; any other duplicate is harmless."""
+    out: dict[str, str] = {}
+    twice: set[str] = set()
+    for key, value in headers.items():
+        name = str(key).lower()
+        if name in out:
+            twice.add(name)
+        out[name] = str(value)
+    if twice:
+        clash = sorted(twice & _VERIFICATION_FIELDS)
+        if not clash:  # Signature-Input itself is single here, so it can be read
+            covered = {c for comps, _ in parse_signature_input(
+                out.get("signature-input", "")).values() for c in comps}
+            clash = sorted(twice & covered)
+        if clash:
+            raise _refuse("invalid_signature",
+                          f"header {clash[0]} arrives under two spellings")
+    return out
 
 
 def _header(headers: Mapping[str, str], name: str) -> str:
