@@ -13,6 +13,7 @@ Contains the pieces the upstream library is missing for the AI-agent profiles:
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -25,10 +26,14 @@ from http_message_signatures.structures import CaseInsensitiveDict
 
 # http-message-signatures 2.1.0 (19.10.2026) dropped its vendored `http_sfv` module for the
 # `http-sf` package, whose `compat` module keeps the same parse()/params/value API.
+# Imported by name so the module is typed Any whichever one is installed: static
+# imports need `type: ignore` comments that are unused on one side or the other,
+# and strict mypy fails on an unused ignore.
+http_sfv: Any
 try:  # 2.1.0 and later
-    from http_sf import compat as http_sfv  # type: ignore[import-not-found,no-redef]
+    http_sfv = importlib.import_module("http_sf.compat")
 except ImportError:  # 2.0.x
-    from http_message_signatures import http_sfv  # type: ignore[attr-defined,no-redef]
+    http_sfv = importlib.import_module("http_message_signatures.http_sfv")
 
 __all__ = [
     "ED25519",
@@ -48,8 +53,8 @@ __all__ = [
 ]
 
 # The library ships no explicit re-exports (strict mypy: attr-defined) — alias once.
-SFDictionary = http_sfv.Dictionary  # type: ignore[attr-defined]
-SFItem = http_sfv.Item  # type: ignore[attr-defined]
+SFDictionary = http_sfv.Dictionary
+SFItem = http_sfv.Item
 ED25519 = algorithms.ED25519  # type: ignore[attr-defined]
 
 
