@@ -444,6 +444,45 @@ def test_partition_is_the_host_alone() -> None:
     )} == {"xn--bcher-kva.example"}
 
 
+async def test_idna_2003_does_not_fold_another_host_into_a_partition(monkeypatch) -> None:
+    """Re-review finding: the partition used Python's IDNA 2003 codec (ß -> ss)
+    while httpx connects to the IDNA 2008 name, so the issuer
+    https://straße.example (fetched from xn--strae-oqa.example, another host)
+    shared the partition of https://strasse.example and could exhaust it. The
+    partition is now the host httpx actually connects to."""
+    import httpx
+
+    from regent_httpsig.verify import _partition
+
+    assert httpx.URL("https://straße.example/").raw_host == b"xn--strae-oqa.example"
+    assert _partition("https://straße.example") != _partition("https://strasse.example")
+    _register_fully_specified_algs()
+    docs: dict[str, dict[str, Any]] = {}
+    keys: dict[str, Ed25519PrivateKey] = {}
+    for iss in ("https://straße.example", "https://strasse.example"):
+        keys[iss] = priv = Ed25519PrivateKey.generate()
+        docs[f"{iss}/.well-known/aauth-agent.json"] = {"issuer": iss, "jwks_uri": f"{iss}/j"}
+        docs[f"{iss}/j"] = {"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "Ed25519",
+                                      "kid": "k",
+                                      "x": b64url(priv.public_key().public_bytes_raw())}]}
+    verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard(max_entries=100))
+
+    def signed(iss: str) -> dict[str, str]:
+        agent = EgressSigner(seed=generate_seed(), signature_agent=iss)
+        now = int(time.time())
+        token = pyjwt.encode({"iss": iss, "sub": "a", "iat": now, "exp": now + 600,
+                              "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                             keys[iss], algorithm="Ed25519",
+                             headers={"typ": "aa-agent+jwt", "kid": "k"})
+        return agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token)
+
+    for _ in range(10):  # the other issuer's partition is full
+        r = await verifier.verify_detailed("POST", URL, signed("https://straße.example"))
+        assert isinstance(r, VerifiedSignature), r
+    victim = await verifier.verify_detailed("POST", URL, signed("https://strasse.example"))
+    assert isinstance(victim, VerifiedSignature), victim
+
+
 async def test_what_remains_co_tenants_of_one_host_share_a_partition(monkeypatch) -> None:
     """Not prevented, documented: -01 lets a JWK Set live at any path, but the
     partition is the host, so tenants of one shared host (object storage, a

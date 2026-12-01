@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import logging
 import re
@@ -306,17 +305,20 @@ class _KeyidOptionalVerifier(HTTPMessageVerifier):
 
 
 def _partition(url: str) -> str:
-    """The replay guard's partition: the host alone — lowercase, IDNA (ASCII)
-    form, trailing dot stripped; scheme and port ignored, so one host does not
-    become several partitions by serving on several ports or spellings."""
+    """The replay guard's partition: the host alone — the ASCII host httpx
+    actually connects to (IDNA 2008, as httpx encodes it), lowercase, trailing
+    dot stripped; scheme and port ignored, so one host does not become several
+    partitions by serving on several ports or spellings. Python's own ``idna``
+    codec (IDNA 2003) is not used: it folds ß into ss and so merges hosts
+    httpx keeps apart."""
     try:
-        host = urlsplit(url.strip()).hostname or ""
-    except ValueError:
-        host = ""
-    host = host.rstrip(".")
-    with contextlib.suppress(UnicodeError):  # not encodable: keep it as given
-        host = host.encode("idna").decode("ascii")
-    return host.lower() or url
+        host = httpx.URL(url.strip()).raw_host.decode("ascii")
+    except Exception:  # noqa: BLE001 — not a URL httpx would connect to
+        try:
+            host = urlsplit(url.strip()).hostname or ""
+        except ValueError:
+            host = ""
+    return host.rstrip(".").lower() or url
 
 
 def _keys_from_jwks(doc: dict[str, Any]) -> dict[str, Ed25519PublicKey]:

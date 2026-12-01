@@ -22,7 +22,8 @@ C.6 asks for both retention and admission to be bounded:
   the guard to remember it until ``min(expires, created + window + 1)``.
 - **Admission**: every call names a *partition* — the host that vouches for
   the key (the Web Bot Auth directory's host, the AAuth issuer's, the AAuth
-  server's), lowercase, in IDNA form, without a trailing dot; scheme and port
+  server's), as the ASCII name httpx connects to (IDNA 2008), lowercase,
+  without a trailing dot; scheme and port
   ignored. Anyone can mint keys, keyids, JWK Set URLs and ports on their own
   host, but they all land in one partition, and :class:`InMemoryReplayGuard`
   lets one partition hold only ``max_share`` of its capacity. A partition

@@ -436,7 +436,8 @@ admits are bounded (-01 Appendix C.6):
   after its `created`, and remembered until `min(expires, created + window + 1)` — never 25
   hours.
 - **Partition.** Each signature is filed under the host that vouches for its key: the Web Bot
-  Auth directory's host, the AAuth issuer's, or the AAuth server's — lowercase, IDNA form,
+  Auth directory's host, the AAuth issuer's, or the AAuth server's — the ASCII name httpx
+  connects to (IDNA 2008), lowercase,
   trailing dot stripped, port and scheme ignored. Minting keys, keyids, JWK Set URLs or ports on
   one host stays in one partition, and `InMemoryReplayGuard` lets one partition hold at most
   `max_share` (default 10%) of `max_entries`. A partition over its share is refused; other
