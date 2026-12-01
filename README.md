@@ -293,14 +293,13 @@ this release.
 
 ```python
 from regent_httpsig import InMemoryMeter, ResponseSigner, make_usage_endpoint
+from regent_httpsig.fastapi import attach, verify_server_request
 
-async def authenticate_ps(request):          # the PS signs as a server, §11.3.2
-    return await verifier.verify_server(request.method, str(request.url),
-                                        dict(request.headers), await request.body())
+attach(app, verifier)                          # with HttpsigConfig(public_origins=...)
 
 handler = make_usage_endpoint(
     meter,
-    authenticate_ps=authenticate_ps,
+    authenticate_ps=verify_server_request,     # the PS signs as a server, §11.3.2
     unit="USD", decimals=6,
     signer=ResponseSigner(seed=SEED, server_id="https://api.example"),  # dwk aauth-resource.json
 )
@@ -309,6 +308,10 @@ handler = make_usage_endpoint(
 async def usage(request: Request):
     return await handler(request)
 ```
+
+`verify_server_request` verifies against the same URL as the other FastAPI dependencies
+(`public_origins` when set). Do not build the URL from `request.url` yourself: that is the
+client's `Host` (see the warning under Verify).
 
 - `validate_budget_grant(unit, decimals, budget_units)` enforces the resource
   metadata MUSTs before you mint a resource token — the "thousandfold error"

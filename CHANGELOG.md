@@ -134,6 +134,11 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   `Host` unless the proxy in front passes only this service's names; the
   README now says so, and tells framework-free callers to pass the URL of
   their own public origin.
+- `regent_httpsig.fastapi.verify_server_request(request)`: the non-raising
+  server-signature check behind `require_server_signature`, using the same
+  URL (`public_origins` when set). Pass it as `authenticate_ps=` to the usage
+  and revocation endpoints; the README example no longer builds the URL from
+  `request.url`.
 
 ### Fixed
 

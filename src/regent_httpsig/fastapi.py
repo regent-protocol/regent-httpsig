@@ -76,6 +76,7 @@ __all__ = [
     "get_signature",
     "get_signature_error",
     "require_server_signature",
+    "verify_server_request",
     "signature_error_response",
 ]
 
@@ -236,16 +237,26 @@ async def require_signature(request: Request) -> VerifiedSignature:
     )
 
 
+async def verify_server_request(request: Request) -> VerifiedSignature | VerificationError:
+    """Verify a server's (PS/AS) ``jwks_uri`` signature on ``request`` with the
+    attached verifier, against the same URL the other dependencies use
+    (``HttpsigConfig.public_origins`` when set), body covered. Never raises:
+    pass it as ``authenticate_ps=`` to :func:`make_usage_endpoint` or
+    :func:`make_revocation_endpoint` instead of building the URL from
+    ``request.url``, which is the client's Host."""
+    verifier = _verifier_of(request)
+    body = await request.body()
+    url = _public_url(request, verifier.config.public_origins)
+    if url is None:
+        return _not_our_origin()
+    return await verifier.verify_server(request.method, url, dict(request.headers), body)
+
+
 async def require_server_signature(request: Request) -> VerifiedSignature:
     """For endpoints servers call (usage, revocation): the caller must sign
     under the ``jwks_uri`` scheme (-11 §11.3.2); the body is covered. A
     failure is ``401`` + ``Signature-Error``."""
-    verifier = _verifier_of(request)
-    body = await request.body()
-    url = _public_url(request, verifier.config.public_origins)
-    outcome = _not_our_origin() if url is None else await verifier.verify_server(
-        request.method, url, dict(request.headers), body,
-    )
+    outcome = await verify_server_request(request)
     if isinstance(outcome, VerifiedSignature):
         return outcome
     raise HTTPException(status_code=401, headers=outcome.headers(),
