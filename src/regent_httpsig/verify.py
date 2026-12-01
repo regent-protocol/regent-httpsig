@@ -1090,11 +1090,12 @@ def _normalize_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 def _has_body(headers: Mapping[str, str], body: bytes | None) -> bool:
-    """Whether the request carries a body — from the body passed, or, when the
-    caller did not pass it, from the framing: ``Content-Length`` above zero (or
+    """Whether the request carries a body. When the caller passes the body, the
+    body decides (an empty chunked request is bodiless). Only when it is not
+    passed does the framing count: ``Content-Length`` above zero (or
     unreadable), ``Transfer-Encoding``, or a ``Content-Digest``."""
-    if body:
-        return True
+    if body is not None:
+        return len(body) > 0
     if _header(headers, "transfer-encoding") or _header(headers, "content-digest"):
         return True
     length = _header(headers, "content-length").strip()

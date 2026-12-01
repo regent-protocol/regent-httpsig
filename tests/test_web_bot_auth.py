@@ -645,6 +645,40 @@ async def test_content_length_zero_is_no_body(monkeypatch) -> None:
     _ok(await verifier.verify_detailed("POST", URL, headers))
 
 
+async def test_a_passed_body_decides_over_the_framing(monkeypatch) -> None:
+    """Re-review finding (a regression on e45c347): an empty chunked request whose
+    actual body (b"") was passed still counted as having a body because of
+    Transfer-Encoding. When the body is passed, the body decides; the framing
+    headers count only when it is not."""
+    bot = Bot()
+    verifier = _verifier({DIRECTORY: bot.directory()}, monkeypatch, money())
+    headers = wba_sign(bot, "POST", URL, covered=BASE, headers={"Transfer-Encoding": "chunked"})
+    _ok(await verifier.verify_detailed("POST", URL, headers, b""))
+
+
+async def test_aauth_passed_empty_body_with_chunked_framing(monkeypatch) -> None:
+    import jwt as pyjwt
+
+    from regent_httpsig import EgressSigner, generate_seed
+    from regent_httpsig.verify import _register_fully_specified_algs
+
+    _register_fully_specified_algs()
+    iss = "https://issuer.example"
+    ipriv = Ed25519PrivateKey.generate()
+    ijwk = {"kty": "OKP", "crv": "Ed25519", "kid": "k", "alg": "Ed25519",
+            "x": b64url(ipriv.public_key().public_bytes_raw())}
+    docs = {f"{iss}/.well-known/aauth-agent.json": {"issuer": iss, "jwks_uri": f"{iss}/j"},
+            f"{iss}/j": {"keys": [ijwk]}}
+    agent = EgressSigner(seed=generate_seed(), signature_agent=iss)
+    now = int(time.time())
+    token = pyjwt.encode({"iss": iss, "sub": "a", "iat": now, "exp": now + 600,
+                          "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                         ipriv, algorithm="Ed25519", headers={"typ": "aa-agent+jwt", "kid": "k"})
+    headers = agent.sign_aauth("POST", URL, {"Host": "api.example",
+                                              "Transfer-Encoding": "chunked"}, token=token)
+    _ok(await _verifier(docs, monkeypatch).verify_detailed("POST", URL, headers, b""))
+
+
 async def test_aauth_body_not_passed_is_refused(monkeypatch) -> None:
     """Same rule on the AAuth path: -11 requires the digest to be covered when
     there is a body, and a digest nobody checks binds nothing."""

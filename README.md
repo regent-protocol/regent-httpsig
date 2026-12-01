@@ -394,10 +394,10 @@ HttpsigConfig(
 
 and pass the request body to `verify()` (the FastAPI layer does), plus a replay guard. Signers
 that cover less are then refused with `invalid_input` and the list of components you require.
-A request counts as having a body when you pass one, or when it says so itself
-(`Content-Length` above zero, `Transfer-Encoding`, `Content-Digest`); if it must cover
-`content-digest` and you did not pass the body, it is refused, because a digest nobody checks
-binds nothing.
+When you pass the body, the body decides whether the request has one (an empty body is no
+body, whatever the framing says). When you do not, the request's own framing decides
+(`Content-Length` above zero, `Transfer-Encoding`, `Content-Digest`); if it then must cover
+`content-digest`, it is refused, because a digest nobody checks binds nothing.
 
 ### Replay
 
