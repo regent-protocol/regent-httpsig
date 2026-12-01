@@ -93,6 +93,9 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - A Web Bot Auth `keyid` selects a directory key by thumbprint, then by
   `kid` (Google-Agent's directory labels its keys with short kids); the
   reported `keyid` is always the thumbprint.
+- A verified Web Bot Auth signature carries `claims["directory"]` (the exact
+  URL the key was fetched from, query included; `agent` is the identifier
+  without it) and `claims["jwk"]` (the key, RFC 7638 members).
 - `jwk.b64url_decode_strict()`, `jwk.check_jwk_members()`,
   `sfv.parse_covered_components()`, `sfv.signature_agent_member()`.
 - The FastAPI layer hands the body to the Web Bot Auth path when a

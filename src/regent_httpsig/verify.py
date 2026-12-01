@@ -58,7 +58,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from http_message_signatures import HTTPMessageVerifier  # type: ignore[attr-defined]
 
 from regent_httpsig.config import HttpsigConfig
-from regent_httpsig.jwk import check_jwk_members, jwk_thumbprint, load_ed25519_jwk
+from regent_httpsig.jwk import b64url, check_jwk_members, jwk_thumbprint, load_ed25519_jwk
 from regent_httpsig.netguard import NotPublicURL, assert_public_url
 from regent_httpsig.replay import ReplayGuard, ReplayGuardFull
 from regent_httpsig.sfv import (
@@ -183,7 +183,9 @@ class VerifiedSignature:
     trusted: bool  # agent/issuer is on the configured trust list
     sub: str | None = None  # AAuth agent id (token `sub`)
     label: str = ""
-    claims: dict[str, Any] = field(default_factory=dict)  # AAuth token claims (redacted)
+    # AAuth: token claims (redacted). Web Bot Auth: "directory" (the URL the key
+    # was fetched from, query included) and "jwk" (the key, RFC 7638 members).
+    claims: dict[str, Any] = field(default_factory=dict)
 
     def context(self) -> dict[str, Any]:
         """A flat dict suitable for logging / policy engines / audit trails."""
@@ -572,8 +574,13 @@ class HttpsigVerifier:
                                  agent)
         trusted = any((_split_agent_url(t) or ("", "", t))[2] == agent
                       for t in self.config.trusted_agents)
+        # Where the key came from, exactly: `agent` is the identifier (query
+        # dropped, -01 §5.5); the URL fetched and the key it gave are kept here
+        # so a relying party can record both.
+        jwk = {"kty": "OKP", "crv": "Ed25519", "x": b64url(key.public_bytes_raw())}
         return VerifiedSignature(scheme=WBA_TAG, agent=agent, keyid=keyid,
-                                 trusted=trusted, label=label)
+                                 trusted=trusted, label=label,
+                                 claims={"directory": fetch_url, "jwk": jwk})
 
     def _wba_directory(self, headers: dict[str, str], label: str) -> tuple[str, str]:
         """-01 §5.2.1/§5.2.2: the ``Signature-Agent`` member this signature

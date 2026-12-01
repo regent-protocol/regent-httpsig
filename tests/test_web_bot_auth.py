@@ -379,6 +379,22 @@ async def test_member_value_resolved_directly_as_a_jwk_set(monkeypatch) -> None:
     assert sig.agent == jwks
 
 
+async def test_claims_say_exactly_where_the_key_came_from(monkeypatch) -> None:
+    """sig.agent is an identifier (no query); claims keep the URL that was
+    fetched and the key it gave, so a relying party can store both."""
+    bot = Bot()
+    jwks = f"{BOT}/agents/7/jwks.json?v=2"
+    verifier = _verifier({jwks: bot.directory(), DIRECTORY: bot.directory()}, monkeypatch)
+    direct = wba_sign(bot, "GET", URL, agent=f'sig1="{jwks}"',
+                      covered=('"@authority"', '"signature-agent";key="sig1"'))
+    sig = _ok(await verifier.verify_detailed("GET", URL, direct))
+    assert sig.claims["directory"] == jwks
+    assert sig.claims["jwk"] == {"kty": "OKP", "crv": "Ed25519", "x": bot.jwk["x"]}
+    assert jwk_thumbprint(sig.claims["jwk"]) == sig.keyid
+    legacy = _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    assert legacy.claims["directory"] == DIRECTORY
+
+
 @pytest.mark.parametrize("agent", [
     '"https://BOT.example:443/"',  # normalized: case, default port, empty path
     '"https://bot.example/"',

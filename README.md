@@ -79,8 +79,14 @@ chatgpt.com published on 1 December 2026):
 ```text
 VerifiedSignature(scheme='web-bot-auth', agent='https://chatgpt.com',
                   keyid='ArwjqcCqtA5oxEWkzXGC-To_0A9whHmajCHtfe8I9aY', trusted=False,
-                  sub=None, label=…, claims={})
+                  sub=None, label=…,
+                  claims={'directory': 'https://chatgpt.com/.well-known/http-message-signatures-directory',
+                          'jwk': {'kty': 'OKP', 'crv': 'Ed25519',
+                                  'x': 'P_1c4SX6fCavDcq6FRegWcVvaOKsp_aXHPEN1FcKDIA'}})
 ```
+
+`claims["directory"]` is the exact URL the key was fetched from (query included) and
+`claims["jwk"]` the key itself, so you can record where a key came from, not only who it named.
 
 Verification is **enrichment by default**: no `Signature` header costs nothing, a bad
 signature yields `None`, and nothing ever raises on untrusted input. `verify_detailed()`
