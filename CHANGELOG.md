@@ -115,7 +115,9 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   for at most `HttpsigConfig.wba_max_stale_seconds` (default 600) after it
   went stale; then a failed refetch is a failure. Only a successful fetch
   replaces the copy. 0.7 dropped the keys on the first failed refetch after
-  `cache_ttl`, which AAuth issuer and server JWKS still do.
+  `cache_ttl`, which AAuth issuer and server JWKS still do — also when a Web
+  Bot Auth request names the same URL: a stale copy is handed only to the
+  Web Bot Auth path and never stored as a fresh entry.
 - A verified Web Bot Auth signature carries `claims["directory"]` (the exact
   URL the key was fetched from, query included; `agent` is the identifier
   without it) and `claims["jwk"]` (the key, RFC 7638 members).

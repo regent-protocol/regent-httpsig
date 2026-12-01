@@ -425,8 +425,12 @@ class HttpsigVerifier:
         self._owns_client = http_client is None
         self._is_revoked = is_revoked
         # url -> (expires_monotonic, parsed JSON | None for negative entries,
-        #         monotonic time until which a failed refetch may serve it stale)
-        self._cache: dict[str, tuple[float, dict[str, Any] | None, float]] = {}
+        #         monotonic time until which a Web Bot Auth reader may be served
+        #         the last good copy, that last good copy). A failed refetch is
+        #         always stored as a negative entry: the stale copy is handed out
+        #         only to stale_ok readers, never to the AAuth path.
+        self._cache: dict[
+            str, tuple[float, dict[str, Any] | None, float, dict[str, Any] | None]] = {}
 
     async def verify(
         self, method: str, url: str, headers: Mapping[str, str],
@@ -511,11 +515,11 @@ class HttpsigVerifier:
         return False, None
 
     def _cache_put(self, url: str, doc: dict[str, Any] | None, ttl: float,
-                   stale_until: float = 0.0) -> None:
+                   stale_until: float = 0.0, last_good: dict[str, Any] | None = None) -> None:
         if url not in self._cache and len(self._cache) >= self.config.cache_max_entries:
             # Evict the soonest-to-expire entry; bounds memory against keyid spam.
             self._cache.pop(min(self._cache, key=lambda k: self._cache[k][0]), None)
-        self._cache[url] = (_monotonic() + ttl, doc, stale_until)
+        self._cache[url] = (_monotonic() + ttl, doc, stale_until, last_good)
 
     def _cache_forget(self, url: str) -> None:
         self._cache.pop(url, None)
@@ -530,16 +534,16 @@ class HttpsigVerifier:
         refetch is a failure. Only a successful fetch replaces the copy,
         including one that no longer lists a key, which is how a removed key
         stops verifying. Without it (AAuth issuer and server JWKS) a failure
-        is a failure, as in 0.7."""
+        is a failure, as in 0.7: a failed refetch is stored as a negative
+        entry for every reader, and the stale copy is decided per read, so it
+        never reaches a reader that did not ask for it."""
         cfg = self.config
-        hit, doc = self._cache_get(url)
-        if hit:
-            return doc
-        entry = self._cache.get(url)
         now = _monotonic()
-        stale, stale_until = None, 0.0
-        if stale_ok and entry is not None and entry[1] is not None and now < entry[2]:
-            stale, stale_until = entry[1], entry[2]
+        entry = self._cache.get(url)
+        stale_until, last_good = (entry[2], entry[3]) if entry else (0.0, None)
+        stale = last_good if stale_ok and now < stale_until else None
+        if entry and entry[0] > now:
+            return entry[1] if entry[1] is not None else stale
         try:
             parsed = urlsplit(url)
             if parsed.scheme != "https" and parsed.hostname not in cfg.insecure_hosts:
@@ -562,15 +566,12 @@ class HttpsigVerifier:
                 raise ValueError("directory is not a JSON object")
         except Exception as exc:  # noqa: BLE001 — any failure = unverifiable, not fatal
             logger.info("directory fetch failed url=%s: %s", url, str(exc)[:200])
-            # The last good copy (or None) for negative_cache_ttl, then retry —
-            # never past the end of its stale allowance.
-            ttl = float(cfg.negative_cache_ttl)
-            if stale is not None:
-                ttl = min(ttl, stale_until - now)
-            self._cache_put(url, stale, ttl, stale_until)
+            # Negative for everyone; the last good copy rides along for
+            # stale_ok readers, each read checking its allowance.
+            self._cache_put(url, None, cfg.negative_cache_ttl, stale_until, last_good)
             return stale
-        until = now + cfg.cache_ttl + cfg.wba_max_stale_seconds if stale_ok else 0.0
-        self._cache_put(url, doc, cfg.cache_ttl, until)
+        self._cache_put(url, doc, cfg.cache_ttl,
+                        now + cfg.cache_ttl + cfg.wba_max_stale_seconds, doc)
         return doc
 
     async def _jwks_key(self, jwks_url: str, kid: str | None) -> dict[str, Any]:

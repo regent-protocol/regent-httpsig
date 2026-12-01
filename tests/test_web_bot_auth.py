@@ -610,6 +610,33 @@ async def _no_dns(url: str, allow_hosts: frozenset[str] = frozenset()) -> None:
     return None
 
 
+async def test_a_stale_copy_served_to_web_bot_auth_never_reaches_aauth(monkeypatch) -> None:
+    """Round-3 finding: the cache is shared by URL. A Web Bot Auth request whose
+    Signature-Agent names an AAuth issuer's JWKS URL made a failed refetch store
+    the stale JWKS as a fresh entry, and the AAuth path then read it as a hit and
+    accepted a token signed with a key the issuer had already removed."""
+    clock = [1000.0]
+    monkeypatch.setattr(verify_mod, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(verify_mod, "assert_public_url", _no_dns)
+    old = Ed25519PrivateKey.generate()
+    answer: dict[str, Any] = {"status": 200}
+    client, sign, jwk = _aauth_issuer_over_http(monkeypatch, answer)
+    answer["keys"] = [jwk(old, "k1")]
+    verifier = HttpsigVerifier(HttpsigConfig(cache_ttl=10, negative_cache_ttl=5),
+                               http_client=client)
+    probe = Bot()  # any Web Bot Auth signature that reaches the directory fetch
+    nudge = wba_sign(probe, "GET", URL, agent='sig1="https://issuer.example/jwks"',
+                     covered=('"@authority"', '"signature-agent";key="sig1"'))
+    signed = sign(old, "k1")
+    await verifier.verify_detailed("GET", URL, nudge)
+    _ok(await verifier.verify_detailed("POST", URL, signed))
+    answer.update(status=503, keys=[])  # the issuer removed k1; its JWKS now fails
+    clock[0] = 1011  # the cached JWKS has expired
+    await verifier.verify_detailed("GET", URL, nudge)  # a failed refetch on the WBA path
+    _error(await verifier.verify_detailed("POST", URL, signed))
+    await client.aclose()
+
+
 BASE = ('"@method"', '"@authority"', '"@path"', '"signature-agent"')
 
 
