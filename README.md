@@ -367,6 +367,12 @@ verifier = HttpsigVerifier(HttpsigConfig(
 
 Pass your app's shared client to reuse its pool: `HttpsigVerifier(http_client=my_async_client)`.
 
+**One deliberate deviation from -01:** `max_age_hours` (25) bounds the age of `created` even
+when `expires` is later. -01 sets no upper bound (it recommends `expires` at most 24 hours
+after `created`), but its own test vectors expire in 2124, and -01 §6.9 says a precomputed
+signature must not become a long-lived credential. A signer whose signatures are meant to
+live longer than 25 hours is refused; raise `max_age_hours` to accept it.
+
 **Web Bot Auth defaults are the draft's minimum, not a payment profile.** Under -01 a signature
 must cover `@authority` (or `@target-uri`) and its `Signature-Agent` member, and carry
 `expires`; `expires` has no grace and `created` may be at most 5 seconds ahead of your clock.

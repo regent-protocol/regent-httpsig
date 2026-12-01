@@ -122,6 +122,11 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - Strict mypy passes again: CI on `main` had failed since 0.7.2 on unused
   `type: ignore` comments.
 
+`max_age_hours` (25) still bounds the age of a Web Bot Auth `created` even
+when `expires` is later — stricter than -01, which sets no upper bound, so
+that a far `expires` does not make a long-lived credential (-01 §6.9). Raise
+it to accept longer-lived signatures.
+
 `http-message-signatures` stays below 2.1.
 
 ## 0.7.3

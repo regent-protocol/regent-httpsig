@@ -33,7 +33,11 @@ class HttpsigConfig:
     # Origins/issuers you additionally mark as trusted (``VerifiedSignature.trusted``).
     # Verification itself never depends on this — it only annotates the result.
     trusted_agents: frozenset[str] = field(default_factory=frozenset)
-    # Web Bot Auth only: reject signatures created earlier than this many hours ago.
+    # Web Bot Auth only: reject signatures created earlier than this many hours ago,
+    # whatever their `expires` says. Stricter than -01, which sets no upper bound
+    # (it RECOMMENDS expires ≤ 24 h after created): kept so that a signature with a
+    # far `expires` (the draft's own vectors expire in 2124) is not a long-lived
+    # credential (-01 §6.9). Raise it to accept signatures meant to live longer.
     max_age_hours: int = 25
     # Web Bot Auth: covered components every signature must include. "@authority",
     # "@path", "@query" and "@scheme" are also satisfied by "@target-uri" (which

@@ -285,6 +285,22 @@ async def test_max_validity(monkeypatch, validity: int, verified: bool) -> None:
     assert isinstance(result, VerifiedSignature) is verified, result
 
 
+async def test_max_age_hours_bounds_created_even_when_expires_is_later(monkeypatch) -> None:
+    """A documented deviation: -01 sets no upper bound on validity (it only
+    RECOMMENDS ≤ 24 h), but max_age_hours (25) bounds the age of `created`
+    whatever `expires` says — the draft's own vectors expire in 2124, and -01
+    §6.9 forbids treating such a signature as a long-lived credential. A
+    relying party that accepts longer signatures raises max_age_hours."""
+    bot = Bot()
+    headers = wba_sign(bot, "GET", URL, created=T - 26 * 3600, expires=T + 7 * 86400)
+    _clock(monkeypatch, T)
+    default = _verifier({DIRECTORY: bot.directory()}, monkeypatch)
+    assert "25 hours" in _error(await default.verify_detailed("GET", URL, headers)).detail
+    longer = _verifier({DIRECTORY: bot.directory()}, monkeypatch,
+                       HttpsigConfig(max_age_hours=8 * 24))
+    _ok(await longer.verify_detailed("GET", URL, headers))
+
+
 async def test_default_validity_is_not_capped(monkeypatch) -> None:
     """-01 only RECOMMENDS expires ≤ 24 h after created; the default does not
     refuse a longer one (max_age_hours still bounds the age of `created`)."""
