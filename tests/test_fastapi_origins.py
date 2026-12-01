@@ -119,3 +119,31 @@ def test_scheme_is_chosen_when_both_http_and_https_are_configured(monkeypatch) -
                         content=body)
         assert r.status_code == 200, (proto, r.text)
         assert seen[-1] == expected
+
+
+def test_verify_server_request_takes_allowed_dwk(monkeypatch) -> None:
+    """Same parameter and meaning as HttpsigVerifier.verify_server: an endpoint
+    only an AS may call refuses a PS's signature (dwk aauth-person.json)."""
+    import functools
+
+    ps, verifier, seen = _setup(monkeypatch)
+    only_as = functools.partial(verify_server_request, allowed_dwk=("aauth-access.json",))
+    app = FastAPI()
+    attach(app, verifier)
+    for path, auth in (("/usage", verify_server_request), ("/as-only", only_as)):
+        handler = make_usage_endpoint(InMemoryMeter(), authenticate_ps=auth,
+                                      unit="USD", decimals=2)
+
+        async def route(request: Request, handler: Any = handler) -> Any:
+            return await handler(request)
+
+        app.add_api_route(path, route, methods=["POST"])
+
+    client = TestClient(app)
+    body = json.dumps({"sub": "sub-1"}).encode()
+    for path, status in (("/usage", 200), ("/as-only", 401)):
+        signed = ps.sign("POST", f"{ORIGIN}{path}", {"content-type": "application/json"},
+                         body=body)
+        r = client.post(path, headers={**signed, "Host": "api.example"}, content=body)
+        assert r.status_code == status, (path, r.text)
+    assert r.headers["Signature-Error"] == "error=invalid_key"

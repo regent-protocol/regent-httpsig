@@ -59,6 +59,7 @@ from regent_httpsig.sfv import (
 from regent_httpsig.verify import (
     AAUTH_AUTH_TYP,
     AAUTH_PERSON_TYP,
+    SERVER_DWKS,
     HttpsigVerifier,
     VerificationError,
     VerifiedSignature,
@@ -240,11 +241,16 @@ async def require_signature(request: Request) -> VerifiedSignature:
     )
 
 
-async def verify_server_request(request: Request) -> VerifiedSignature | VerificationError:
+async def verify_server_request(
+    request: Request, *, allowed_dwk: tuple[str, ...] = SERVER_DWKS,
+) -> VerifiedSignature | VerificationError:
     """Verify a server's (PS/AS) ``jwks_uri`` signature on ``request`` with the
     attached verifier, against the same URL the other dependencies use
-    (``HttpsigConfig.public_origins`` when set), body covered. Never raises:
-    pass it as ``authenticate_ps=`` to :func:`make_usage_endpoint` or
+    (``HttpsigConfig.public_origins`` when set), body covered. ``allowed_dwk``
+    has the meaning it has in :meth:`HttpsigVerifier.verify_server` (the
+    metadata documents a caller may sign under; others are ``invalid_key``).
+    Never raises: pass it (or a ``functools.partial`` of it) as
+    ``authenticate_ps=`` to :func:`make_usage_endpoint` or
     :func:`make_revocation_endpoint` instead of building the URL from
     ``request.url``, which is the client's Host."""
     verifier = _verifier_of(request)
@@ -252,7 +258,8 @@ async def verify_server_request(request: Request) -> VerifiedSignature | Verific
     url = _public_url(request, verifier.config.public_origins)
     if url is None:
         return _not_our_origin()
-    return await verifier.verify_server(request.method, url, dict(request.headers), body)
+    return await verifier.verify_server(request.method, url, dict(request.headers), body,
+                                        allowed_dwk=allowed_dwk)
 
 
 async def require_server_signature(request: Request) -> VerifiedSignature:
