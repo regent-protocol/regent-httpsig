@@ -17,7 +17,12 @@ Two schemes are accepted side by side (both ride the same ``Signature`` /
   ``{iss}/.well-known/{dwk}``, verifies the token; the token's ``cnf.jwk``
   verifies the request signature (proof of possession). Servers (a PS or AS
   calling a resource's usage or revocation endpoint) sign under the ``jwks_uri``
-  scheme with ``id``, ``dwk`` and ``kid``. Requires the ``[aauth]`` extra.
+  scheme with ``id``, ``dwk`` and ``kid``; :meth:`HttpsigVerifier.verify` accepts
+  that scheme only from a server pinned in ``trusted_ps``. Requires the
+  ``[aauth]`` extra.
+
+``VerifiedSignature.keyid`` is always the RFC 7638 thumbprint of the key that
+verified the signature. It is an identity only together with ``scheme``.
 
 Failures are typed, not silent: :meth:`HttpsigVerifier.verify_detailed` returns
 a :class:`VerificationError` carrying the ``Signature-Error`` code of
@@ -115,7 +120,11 @@ class VerifiedSignature:
 
     scheme: str  # "web-bot-auth" | "aauth" | "aauth-person" | "aauth-auth" | "aauth-server"
     agent: str  # WBA: Signature-Agent origin; AAuth: the token issuer / the server id
-    keyid: str  # RFC 7638 / RFC 8037 A.3 JWK thumbprint (server scheme: the JWKS kid)
+    # RFC 7638 / RFC 8037 A.3 thumbprint of the key that verified the signature,
+    # in every scheme. It names a key, not who holds it: treat it as an identity
+    # only together with `scheme` (and `agent`) — a Web Bot Auth key, an AAuth
+    # cnf key and a server key are different things even when one party holds all.
+    keyid: str
     trusted: bool  # agent/issuer is on the configured trust list
     sub: str | None = None  # AAuth agent id (token `sub`)
     label: str = ""
@@ -324,7 +333,9 @@ class HttpsigVerifier:
     ) -> VerifiedSignature | VerificationError:
         """Verify a request a *server* signed under the ``jwks_uri`` scheme
         (§11.3.2): a PS or AS at a revocation or usage endpoint. The caller is
-        identified by ``id``; ``trusted`` says whether it is a configured PS."""
+        identified by ``id``; ``trusted`` says whether it is a configured PS.
+        Unlike :meth:`verify`, a server missing from ``trusted_ps`` is verified
+        too (``trusted=False``) — the endpoint decides whether to accept it."""
         hdrs = {str(k): str(v) for k, v in headers.items()}
         try:
             members = parse_signature_key(_header(hdrs, "signature-key"))
@@ -494,6 +505,13 @@ class HttpsigVerifier:
         if scheme == "jwt":
             return await self._verify_jwt_scheme(method, url, headers, body, label, params)
         if scheme == "jwks_uri":
+            # A server names its own kid: on the generic path only a pinned
+            # server is an identity (verify_server() is the explicit entry).
+            server_id = str(params.get("id") or "")
+            cfg = self.config
+            if server_id not in cfg.trusted_ps and not cfg.allow_unpinned_servers:
+                raise _refuse("invalid_key", f"server {server_id or '(no id)'} is not a "
+                              "configured PS/AS (trusted_ps)")
             return await self._verify_server_scheme(method, url, headers, body, label, params)
         raise _refuse("unsupported_scheme", f"scheme {scheme!r} is not accepted",
                       accept_schemes=AAUTH_ACCEPT_SCHEMES)
@@ -729,7 +747,9 @@ class HttpsigVerifier:
         return VerifiedSignature(
             scheme="aauth-server",
             agent=server_id,
-            keyid=kid,
+            # The thumbprint of the key that verified, never the kid: the kid is a
+            # label the server chose and may copy from anyone (claims["kid"]).
+            keyid=jwk_thumbprint(jwk),
             trusted=server_id in cfg.trusted_ps or server_id in cfg.trusted_agents,
             label=label,
             claims={"iss": server_id, "dwk": dwk, "kid": kid},

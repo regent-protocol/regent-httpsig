@@ -58,5 +58,14 @@ class HttpsigConfig:
     # an established relationship with its PS, so trust is pinned by
     # configuration. The value may be "" to discover the JWKS through the
     # issuer's metadata document ({id}/.well-known/{dwk}) instead of a fixed URL.
-    # Empty (the default) disables the auth-token and server paths entirely.
+    # Empty (the default): auth tokens are refused, and verify()/verify_detailed()
+    # refuse every jwks_uri server signature (invalid_key). verify_server() — the
+    # explicit entry point for usage and revocation endpoints — still verifies a
+    # server that is not listed here and reports it with trusted=False; the
+    # endpoint decides whether to accept it.
     trusted_ps: Mapping[str, str] = field(default_factory=dict)
+    # Let verify()/verify_detailed() accept a jwks_uri server signature from an
+    # `id` that is not in trusted_ps (reported with trusted=False). Off by
+    # default: a server names its own key, so an unpinned server signature
+    # proves only that someone controls that https origin.
+    allow_unpinned_servers: bool = False

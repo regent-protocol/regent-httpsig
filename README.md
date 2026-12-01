@@ -25,10 +25,15 @@ attach(app, HttpsigVerifier())
 @app.post("/v1/orders")
 async def create_order(sig: VerifiedSignature | None = SignatureDep):
     if sig:
+        print(sig.scheme)   # "web-bot-auth"
         print(sig.agent)    # "https://chatgpt.com"
         print(sig.keyid)    # RFC 7638 key thumbprint
     ...
 ```
+
+`sig.keyid` is the thumbprint of the key that signed, in every scheme. Check `sig.scheme`
+before you treat it as an identity, and key any lookup on `(scheme, keyid)`, never on the
+keyid alone: a Web Bot Auth key, an AAuth agent key and a server key are different identities.
 
 No FastAPI? The core has no framework dependencies:
 
@@ -124,7 +129,9 @@ keyid-less shape is pinned in CI.
   (`aa-person+jwt`, opt-in via `HttpsigConfig.resource_url`) or an auth token
   (`aa-auth+jwt`, pinned via `trusted_ps`); the issuer's JWKS, discovered through
   `{iss}/.well-known/{dwk}`, verifies the token, the token's `cnf.jwk` verifies the request
-  signature. Servers sign under `jwks_uri` (`id`/`dwk`/`kid`). Install with
+  signature. Servers sign under `jwks_uri` (`id`/`dwk`/`kid`); `verify()` accepts that
+  scheme only from a server pinned in `trusted_ps` (`allow_unpinned_servers=True` opens
+  it), while `verify_server()` is the entry point for usage and revocation endpoints. Install with
   `pip install 'regent-httpsig[aauth]'`. 0.7.0 is the **-11 cut-over** — one dialect, as
   published: fully-specified algorithms only (RFC 9864; `EdDSA` is refused), the required
   covered components, the 60-second `created` window, no tolerance on `exp`, revoked tokens
