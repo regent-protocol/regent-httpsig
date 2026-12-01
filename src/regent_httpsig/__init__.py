@@ -15,6 +15,7 @@ from regent_httpsig.budget import (
 from regent_httpsig.config import HttpsigConfig
 from regent_httpsig.jwk import b64url, jwk_thumbprint, load_ed25519_jwk
 from regent_httpsig.netguard import NotPublicURL, assert_public_url
+from regent_httpsig.replay import InMemoryReplayGuard, ReplayGuard, ReplayGuardFull
 from regent_httpsig.sfv import (
     build_aauth_budget_header,
     build_aauth_requirement,
@@ -56,7 +57,10 @@ __all__ = [
     "HttpsigConfig",
     "HttpsigVerifier",
     "InMemoryMeter",
+    "InMemoryReplayGuard",
     "InsufficientBudget",
+    "ReplayGuard",
+    "ReplayGuardFull",
     "TokenRevoked",
     "InvalidBudgetClaim",
     "NotPublicURL",

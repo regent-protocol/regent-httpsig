@@ -282,6 +282,32 @@ HttpsigConfig(
 and pass the request body to `verify()` (the FastAPI layer does), plus a replay guard. Signers
 that cover less are then refused with `invalid_input` and the list of components you require.
 
+### Replay
+
+**A valid signature can be presented again, by anyone who saw it, until it expires** (or, on
+the AAuth path, until its 60-second `created` window closes). The verifier does not stop this
+unless you give it a replay guard, or your application makes the action idempotent itself:
+
+```python
+from regent_httpsig import HttpsigVerifier, InMemoryReplayGuard
+
+verifier = HttpsigVerifier(config, replay_guard=InMemoryReplayGuard(max_entries=100_000))
+```
+
+With a guard, the second presentation is refused with `invalid_signature` ("already used") on
+both paths. "The same" means the same key and the same signature base (every covered value plus
+`created`, `expires` and any `nonce`), not the same `Signature` bytes — an ECDSA signature has a
+twin that verifies too — and not the label, which intermediaries may change. AAuth has no
+Signature-Error code for replay; `invalid_signature` is the code -11 already gives a signature
+that verifies but is no longer acceptable, and the agent's remedy is the same: sign again.
+
+`InMemoryReplayGuard` is **per process** and bounded: with several workers or hosts each one
+accepts a signature once. It never evicts a live entry; when full it refuses (fail closed), so
+size it for your peak verified-request rate times the longest validity you accept. For more
+than one process, implement the one-method `ReplayGuard` protocol (`async first_use(key,
+until) -> bool`) over a shared store, e.g. Redis `SET key 1 NX EXAT until`. A guard that raises
+makes the verifier refuse rather than accept an unchecked signature.
+
 ## Honest limitations
 
 - Web Bot Auth and AAuth are **IETF drafts** (RFC 9421 itself is a final standard). We track

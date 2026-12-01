@@ -60,6 +60,7 @@ from http_message_signatures import HTTPMessageVerifier  # type: ignore[attr-def
 from regent_httpsig.config import HttpsigConfig
 from regent_httpsig.jwk import jwk_thumbprint, load_ed25519_jwk
 from regent_httpsig.netguard import NotPublicURL, assert_public_url
+from regent_httpsig.replay import ReplayGuard
 from regent_httpsig.sfv import (
     ED25519,
     DictKeyComponentResolver,
@@ -319,6 +320,9 @@ class HttpsigVerifier:
     shared :class:`httpx.AsyncClient` to reuse its pool. ``is_revoked(iss,
     jti)`` is how the application tells the verifier about revocations it has
     received (§11.12.5): a token it says yes for is answered ``revoked_jwt``.
+    ``replay_guard`` (opt-in, see :mod:`regent_httpsig.replay`) refuses a
+    signature presented a second time within its validity, on every path;
+    without one a valid signature can be replayed until it expires.
 
     Usage::
 
@@ -334,8 +338,10 @@ class HttpsigVerifier:
         *,
         http_client: httpx.AsyncClient | None = None,
         is_revoked: RevocationCheck | None = None,
+        replay_guard: ReplayGuard | None = None,
     ) -> None:
         self.config = config or HttpsigConfig()
+        self._replay_guard = replay_guard
         self._http = http_client
         self._owns_client = http_client is None
         self._is_revoked = is_revoked
@@ -527,8 +533,9 @@ class HttpsigVerifier:
         key = _keys_from_jwks(directory).get(keyid)
         if key is None:
             raise _refuse("invalid_signature", f"keyid {keyid[:16]}… is not in {fetch_url}")
-        await self._verify_pop(method, url, headers, label, key, ED25519,
-                               "Web Bot Auth signature failed", tag=WBA_TAG)
+        base = await self._verify_pop(method, url, headers, label, key, ED25519,
+                                      "Web Bot Auth signature failed", tag=WBA_TAG)
+        await self._check_replay(WBA_TAG, keyid, base, self._valid_until(params, wba=True))
         trusted = any((_split_agent_url(t) or ("", "", t))[2] == agent
                       for t in self.config.trusted_agents)
         return VerifiedSignature(scheme=WBA_TAG, agent=agent, keyid=keyid,
@@ -660,9 +667,10 @@ class HttpsigVerifier:
     async def _verify_pop(
         self, method: str, url: str, headers: dict[str, str], label: str,
         key: Any, algorithm: Any, detail: str, *, tag: str | None = None,
-    ) -> None:
+    ) -> str:
         """Verify the HTTP Message Signature labelled ``label`` with ``key``
-        (with ``tag``: only that signature, which must carry the tag)."""
+        (with ``tag``: only that signature, which must carry the tag). Returns
+        the signature base that verified — what the replay guard keys on."""
         message = Message(method, url, headers)
         verifier = _KeyidOptionalVerifier(
             signature_algorithm=algorithm,
@@ -678,8 +686,52 @@ class HttpsigVerifier:
             )
         except Exception as exc:  # noqa: BLE001
             raise _refuse("invalid_signature", f"{detail}: {str(exc)[:120]}") from exc
-        if not any(str(r.label) == label for r in results):
+        result = next((r for r in results if str(r.label) == label), None)
+        if result is None:
             raise _refuse("invalid_signature", f"no verified signature labelled {label!r}")
+        # covered_components is the whole base, "@signature-params" line included.
+        return "\n".join(f"{k}: {v}" for k, v in result.covered_components.items())
+
+    def _valid_until(self, params: dict[str, Any], *, wba: bool) -> int:
+        """The first second at which this signature is refused on time grounds —
+        how long the replay guard must remember it."""
+        created = int(params["created"])
+        cfg = self.config
+        if wba:
+            bounds = [created + int(cfg.max_age_hours) * 3600 + 1]
+            if params.get("expires") is None and cfg.wba_max_validity_seconds is not None:
+                bounds.append(created + int(cfg.wba_max_validity_seconds) + 1)
+        else:
+            bounds = [created + int(cfg.signature_window_seconds) + 1]
+        if isinstance(params.get("expires"), int):
+            bounds.append(int(params["expires"]))
+        return min(bounds)
+
+    async def _check_replay(self, scheme: str, keyid: str, base: str, until: int) -> None:
+        """Ask the replay guard, last: only a fully verified signature is recorded.
+
+        The key is the scheme, the keyid and the signature base — not the
+        Signature bytes (an ECDSA signature (r, s) has a twin (r, n-s) that
+        verifies too) and not the label (not signed). A replay is answered
+        ``invalid_signature``: no Signature-Error code names replay, and -11
+        §11.3.4 already uses ``invalid_signature`` for a signature that verifies
+        but is no longer acceptable (created outside the window) — the agent's
+        remedy, signing the request again, is the same. A guard that fails is
+        a refusal too: an unchecked signature is not accepted."""
+        if self._replay_guard is None:
+            return
+        digest = hashlib.sha256(f"{scheme}\n{keyid}\n{base}".encode()).hexdigest()
+        try:
+            fresh = await self._replay_guard.first_use(digest, until)
+        except Exception as exc:  # noqa: BLE001
+            raise _refuse("invalid_signature",
+                          f"replay guard unavailable ({type(exc).__name__}); refused rather "
+                          "than accepted unchecked") from exc
+        if not fresh:
+            raise _refuse("invalid_signature", "this signature was already used (replay)")
+
+    def _signature_params(self, headers: dict[str, str], label: str) -> dict[str, Any]:
+        return parse_signature_input(_header(headers, "signature-input"))[label][1]
 
     async def _verify_jwt_scheme(
         self, method: str, url: str, headers: dict[str, str], body: bytes | None,
@@ -811,13 +863,16 @@ class HttpsigVerifier:
         if not cfg.require_fully_specified_algs and "alg" not in cnf_jwk:
             cnf_jwk = {**cnf_jwk, "alg": "Ed25519"}
         pop_key, algorithm = _load_public_key(cnf_jwk)
-        await self._verify_pop(method, url, headers, label, pop_key, algorithm,
-                               "proof of possession failed")
+        base = await self._verify_pop(method, url, headers, label, pop_key, algorithm,
+                                      "proof of possession failed")
+        keyid = jwk_thumbprint(cnf_jwk)
+        await self._check_replay("aauth", keyid, base, self._valid_until(
+            self._signature_params(headers, label), wba=False))
 
         return VerifiedSignature(
             scheme=scheme,
             agent=iss,
-            keyid=jwk_thumbprint(cnf_jwk),
+            keyid=keyid,
             # An auth-token issuer is by definition a configured, trusted PS/AS.
             trusted=iss in cfg.trusted_agents or typ == AAUTH_AUTH_TYP,
             sub=str(claims.get("sub", "")),
@@ -851,14 +906,17 @@ class HttpsigVerifier:
         jwks_url = await self._issuer_jwks_url(server_id, dwk, override=override or None)
         jwk = await self._jwks_key(jwks_url, kid)
         key, algorithm = _load_public_key(jwk)
-        await self._verify_pop(method, url, headers, label, key, algorithm,
-                               "server signature failed")
+        base = await self._verify_pop(method, url, headers, label, key, algorithm,
+                                      "server signature failed")
+        # The thumbprint of the key that verified, never the kid: the kid is a
+        # label the server chose and may copy from anyone (claims["kid"]).
+        keyid = jwk_thumbprint(jwk)
+        await self._check_replay("aauth-server", keyid, base, self._valid_until(
+            self._signature_params(headers, label), wba=False))
         return VerifiedSignature(
             scheme="aauth-server",
             agent=server_id,
-            # The thumbprint of the key that verified, never the kid: the kid is a
-            # label the server chose and may copy from anyone (claims["kid"]).
-            keyid=jwk_thumbprint(jwk),
+            keyid=keyid,
             trusted=server_id in cfg.trusted_ps or server_id in cfg.trusted_agents,
             label=label,
             claims={"iss": server_id, "dwk": dwk, "kid": kid},
