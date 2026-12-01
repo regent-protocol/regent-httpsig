@@ -331,6 +331,33 @@ async def test_attributed_to_the_covered_member_only(monkeypatch) -> None:
     assert _ok(await verifier.verify_detailed("GET", URL, headers)).agent == BOT
 
 
+async def test_never_attributed_to_the_uncovered_member_keyed_by_the_label(monkeypatch) -> None:
+    """Signature sig1 covers member agent2 (the bot). Member sig1 — keyed by the
+    label but NOT covered — names a decoy whose directory republishes the bot's
+    public key. The label's own member wins only when it is covered."""
+    bot = Bot()
+    docs = {DIRECTORY: bot.directory(),
+            "https://decoy.example/.well-known/http-message-signatures-directory":
+                {"keys": [bot.jwk]}}
+    verifier = _verifier(docs, monkeypatch)
+    headers = wba_sign(bot, "GET", URL, label="sig1",
+                       agent=f'sig1="https://decoy.example", agent2="{BOT}"',
+                       covered=('"@authority"', '"signature-agent";key="agent2"'))
+    assert _ok(await verifier.verify_detailed("GET", URL, headers)).agent == BOT
+
+
+@pytest.mark.parametrize(("age", "verified"), [(300, True), (301, False)])
+async def test_max_validity_without_expires(monkeypatch, age: int, verified: bool) -> None:
+    """With expires optional, wba_max_validity_seconds bounds the age of created."""
+    bot = Bot()
+    verifier = _verifier({DIRECTORY: bot.directory()}, monkeypatch,
+                         HttpsigConfig(wba_require_expires=False, wba_max_validity_seconds=300))
+    headers = wba_sign(bot, "GET", URL, created=T - age, expires=None)
+    _clock(monkeypatch, T)
+    result = await verifier.verify_detailed("GET", URL, headers)
+    assert isinstance(result, VerifiedSignature) is verified, result
+
+
 async def test_a_member_with_parameters_is_ignored(monkeypatch) -> None:
     """-01 §5.2.1: members MUST NOT carry parameters; a verifier MUST ignore one."""
     bot = Bot()

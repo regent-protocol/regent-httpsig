@@ -187,6 +187,50 @@ async def test_a_broken_guard_fails_closed(monkeypatch) -> None:
     assert err.code == "invalid_signature" and "replay guard" in err.detail
 
 
+async def test_concurrent_presentations_one_wins(monkeypatch) -> None:
+    """Twenty copies of one request verified at once: exactly one is accepted."""
+    import asyncio
+
+    signer = EgressSigner(seed=generate_seed(), signature_agent="https://bot.example")
+    docs = {"https://bot.example/.well-known/http-message-signatures-directory":
+            signer.directory()}
+    verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard())
+    headers = signer.sign("GET", URL)
+    results = await asyncio.gather(*(verifier.verify_detailed("GET", URL, headers)
+                                     for _ in range(20)))
+    assert sum(isinstance(r, VerifiedSignature) for r in results) == 1
+
+
+def test_guard_check_and_record_is_atomic_across_threads() -> None:
+    """first_use from several threads (sync frameworks run handlers in a thread
+    pool, each with its own event loop): one key, one True. `until` yields the
+    GIL when it is converted — between the check and the record — so a
+    check-then-record that is not under the lock races every time."""
+    import asyncio
+    import threading
+
+    class SlowUntil:
+        def __int__(self) -> int:
+            time.sleep(0.002)
+            return 2000
+
+    guard = InMemoryReplayGuard(clock=lambda: 1000.0)
+    answers: list[bool] = []
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        until: Any = SlowUntil()
+        answers.append(asyncio.run(guard.first_use("k", until=until, partition="p")))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(answers) == [False] * 7 + [True]
+
+
 # ── AAuth ────────────────────────────────────────────────────────────────────
 
 

@@ -78,6 +78,73 @@ def test_rfc7638_example_thumbprint() -> None:
     assert jwk_thumbprint(padded) == RFC7638_THUMBPRINT  # canonical re-encoding
 
 
+def test_rsa_leading_zero_octets_are_the_same_key() -> None:
+    """RSA n and e are integers (RFC 7518 §6.3.1: minimum octets). A leading
+    0x00 spells the same integer, so it must not give the key a second keyid."""
+    n = b64url_decode_strict(RFC7638_JWK["n"])
+    zero_n = {**RFC7638_JWK, "n": b64url(b"\x00" + n)}
+    zero_e = {**RFC7638_JWK, "e": b64url(b"\x00\x01\x00\x01")}
+    assert jwk_thumbprint(zero_n) == jwk_thumbprint(zero_e) == RFC7638_THUMBPRINT
+
+
+def _issuer_jwks(iss: str, jwk: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {f"{iss}/.well-known/aauth-agent.json": {"issuer": iss, "jwks_uri": f"{iss}/j"},
+            f"{iss}/j": {"keys": [jwk]}}
+
+
+async def test_aauth_rsa_possession_key_with_a_leading_zero_is_refused(monkeypatch) -> None:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    from regent_httpsig.sign import _signature_base
+
+    _register_fully_specified_algs()
+    ipriv = Ed25519PrivateKey.generate()
+    ijwk = {"kty": "OKP", "crv": "Ed25519", "kid": "iss-1", "alg": "Ed25519",
+            "x": b64url(ipriv.public_key().public_bytes_raw())}
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    n = priv.public_key().public_numbers().n.to_bytes(256, "big")
+    verifier = _verifier(_issuer_jwks(ISS, ijwk), monkeypatch)
+    for n_spelling, ok in ((b64url(n), True), (b64url(b"\x00" + n), False)):
+        cnf = {"kty": "RSA", "alg": "RS256", "e": "AQAB", "n": n_spelling}
+        token = _token(ipriv, cnf)
+        headers = {"Host": "api.example", "Signature-Key": f'sig=jwt;jwt="{token}"'}
+        covered = ("@method", "@authority", "@path", "signature-key")
+        inner = "(" + " ".join(f'"{c}"' for c in covered) + f");created={int(time.time())}"
+        base = _signature_base("GET", URL, headers, covered, inner)
+        raw = priv.sign(base.encode(), padding.PKCS1v15(), hashes.SHA256())
+        headers |= {"Signature-Input": f"sig={inner}",
+                    "Signature": f"sig=:{__import__('base64').b64encode(raw).decode()}:"}
+        result = await verifier.verify_detailed("GET", URL, headers)
+        if ok:
+            assert isinstance(result, VerifiedSignature), result
+        else:
+            assert isinstance(result, VerificationError) and result.code == "invalid_key", result
+
+
+async def test_issuer_key_members_are_strict(monkeypatch) -> None:
+    """The issuer's own key (here ES256, parsed by PyJWT, which is lenient) is
+    held to canonical base64url too: a padded y is invalid_key."""
+    _register_fully_specified_algs()
+    ipriv = ec.generate_private_key(ec.SECP256R1())
+    nums = ipriv.public_key().public_numbers()
+    ijwk = {"kty": "EC", "crv": "P-256", "alg": "ES256", "kid": "iss-1",
+            "x": b64url(nums.x.to_bytes(32, "big")), "y": b64url(nums.y.to_bytes(32, "big"))}
+    agent = _signer()
+    now = int(time.time())
+    token = pyjwt.encode({"iss": ISS, "sub": "agent-42", "iat": now, "exp": now + 600,
+                          "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                         ipriv, algorithm="ES256", headers={"typ": "aa-agent+jwt", "kid": "iss-1"})
+    headers = agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token)
+    good = await _verifier(_issuer_jwks(ISS, ijwk), monkeypatch).verify_detailed(
+        "POST", URL, headers)
+    assert isinstance(good, VerifiedSignature), good
+    padded = {**ijwk, "y": ijwk["y"] + "="}
+    bad = await _verifier(_issuer_jwks(ISS, padded), monkeypatch).verify_detailed(
+        "POST", URL, headers)
+    assert isinstance(bad, VerificationError) and bad.code == "invalid_key", bad
+
+
 def test_one_key_one_thumbprint_whatever_the_spelling() -> None:
     """The security review's case: 0.7.x gave 8 keyids for one key."""
     jwk = {k: _signer().public_jwk[k] for k in ("kty", "crv", "x")}

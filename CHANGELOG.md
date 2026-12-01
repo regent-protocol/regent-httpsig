@@ -62,9 +62,11 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   padding, zero unused bits, exact size; RSA in minimal octets): Web Bot
   Auth directory keys spelled otherwise are skipped, AAuth possession,
   issuer and server keys are `invalid_key`. `load_ed25519_jwk()` raises
-  on them. `jwk_thumbprint()` hashes the canonical re-encoding, so a
-  non-canonical JWK now has the thumbprint of the key it encodes, and a
-  member with characters outside the base64 alphabets raises `ValueError`.
+  on them. `jwk_thumbprint()` hashes the canonical re-encoding (for RSA
+  `n`/`e`, the integer in its minimum octets: a leading `0x00` does not
+  make a second keyid), so a non-canonical JWK now has the thumbprint of the
+  key it encodes, and a member with characters outside the base64 alphabets
+  raises `ValueError`.
 
 ### Added
 

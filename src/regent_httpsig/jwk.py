@@ -76,11 +76,19 @@ def _canonical(value: Any) -> str:
     return b64url(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
 
 
+def _canonical_uint(value: Any) -> str:
+    """An RSA integer member (``n``, ``e``) in its minimum octets (RFC 7518
+    §6.3.1): leading zero octets spell the same integer, so they are dropped."""
+    raw = b64url_decode(_canonical(value))
+    return b64url(raw.lstrip(b"\x00") or b"\x00")
+
+
 def jwk_thumbprint(jwk: dict[str, Any]) -> str:
     """RFC 7638 JWK thumbprint (RFC 8037 A.3 for OKP): sha256 over the canonical
     JSON of the required members, base64url without padding. Key material
     (OKP ``x``, EC ``x``/``y``, RSA ``n``/``e``) enters as its canonical
-    re-encoding, so one key has one thumbprint however its JWK spells it.
+    re-encoding — for RSA the integer in its minimum octets — so one key has
+    one thumbprint however its JWK spells it.
 
     This is the keyid form Web Bot Auth uses — e.g. the RFC test key's thumbprint
     is ``poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U``."""
@@ -90,7 +98,7 @@ def jwk_thumbprint(jwk: dict[str, Any]) -> str:
         raise ValueError(f"unsupported kty {jwk.get('kty')!r}")
     values = {m: jwk[m] for m in members}
     for m in _KEY_MATERIAL[kty]:
-        values[m] = _canonical(values[m])
+        values[m] = _canonical_uint(values[m]) if kty == "RSA" else _canonical(values[m])
     canonical = json.dumps(values, separators=(",", ":"), sort_keys=True)
     return b64url(hashlib.sha256(canonical.encode()).digest())
 
