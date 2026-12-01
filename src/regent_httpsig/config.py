@@ -89,7 +89,10 @@ class HttpsigConfig:
     # frozenset({"https://api.example"}). When set, the URL a signature is
     # verified against is built from the configured origin that matches the
     # request's Host (scheme included), and a signed request whose Host matches
-    # none of them is refused before verification. Unset, the URL is rebuilt
+    # none of them is refused before verification. A host listed under both
+    # http:// and https://: X-Forwarded-Proto decides, else https:// (never the
+    # connection's own scheme), so a plain-http client with no proxy whose
+    # signature covers @target-uri or @scheme is refused. Unset, the URL is rebuilt
     # from the client's Host and X-Forwarded-Proto, so a signature made for
     # another site verifies when replayed with that site's Host unless the
     # proxy in front passes only this service's names. Framework-free callers

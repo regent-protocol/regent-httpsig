@@ -105,7 +105,12 @@ carries that header, or `AAuth-Requirement: requirement=agent-token` when nothin
 > signature made for another site verifies here when replayed with that site's `Host`.
 > FastAPI: set `HttpsigConfig(public_origins=frozenset({"https://api.example"}))`; the URL is
 > then built from the configured origin that matches `Host` (scheme included), and a signed
-> request whose `Host` is none of them is refused before verification. **Without that
+> request whose `Host` is none of them is refused before verification. If one host is listed
+> under both `http://` and `https://`, `X-Forwarded-Proto` decides which, and without that
+> header it is `https://` — never the connection's own scheme, which behind a TLS-terminating
+> proxy is plain http. A client that reaches you directly over plain http (no proxy, no
+> header) with a signature covering `@target-uri` or `@scheme` is then refused; list only the
+> scheme you serve, or have the proxy send `X-Forwarded-Proto`. **Without that
 > setting the FastAPI layer rebuilds the URL from the client's `Host` and
 > `X-Forwarded-Proto`, as 0.7 did**, so the proxy in front must pass only your own names (and
 > forward the scheme — nginx: `proxy_set_header X-Forwarded-Proto $scheme;`). If signatures

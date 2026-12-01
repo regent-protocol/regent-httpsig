@@ -128,7 +128,11 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - `HttpsigConfig.public_origins` (FastAPI layer): this service's public
   origin(s). When set, the URL a signature is verified against is built
   from the configured origin matching `Host`, and a signed request whose
-  `Host` is none of them is refused before verification. Unset, the URL is
+  `Host` is none of them is refused before verification. A host configured
+  under both `http://` and `https://`: `X-Forwarded-Proto` decides, else
+  `https://` (never the connection's scheme), so a plain-http client
+  reaching the service without a proxy, whose signature covers
+  `@target-uri` or `@scheme`, is refused. Unset, the URL is
   rebuilt from the client's `Host` and `X-Forwarded-Proto` as in 0.7, so a
   signature made for another site verifies when replayed with that site's
   `Host` unless the proxy in front passes only this service's names; the
