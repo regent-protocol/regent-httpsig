@@ -497,21 +497,32 @@ class HttpsigVerifier:
         return False, None
 
     def _cache_put(self, url: str, doc: dict[str, Any] | None, ttl: float) -> None:
-        if len(self._cache) >= self.config.cache_max_entries:
+        if url not in self._cache and len(self._cache) >= self.config.cache_max_entries:
             # Evict the soonest-to-expire entry; bounds memory against keyid spam.
             self._cache.pop(min(self._cache, key=lambda k: self._cache[k][0]), None)
         self._cache[url] = (time.monotonic() + ttl, doc)
 
     def _cache_forget(self, url: str) -> None:
-        self._cache.pop(url, None)
+        """Make the next read refetch ``url`` — without dropping what it last
+        served, which stays the answer if that refetch fails (-01 §6.10)."""
+        entry = self._cache.get(url)
+        if entry is not None:
+            self._cache[url] = (0.0, entry[1])
 
     async def _fetch_json(self, url: str) -> dict[str, Any] | None:
         """Fetch an attacker-nameable identity document safely: https-only
-        (except allow-listed dev hosts), public-IP-only, size-capped, cached."""
+        (except allow-listed dev hosts), public-IP-only, size-capped, cached.
+
+        A failed fetch is not evidence (-01 §6.10): if the document was fetched
+        before, the last good copy keeps being served (and the failure is
+        retried after ``negative_cache_ttl``). Only a successful fetch replaces
+        it — including one that no longer contains a key, which is how a
+        removed key stops verifying."""
         cfg = self.config
         hit, doc = self._cache_get(url)
         if hit:
             return doc
+        stale = self._cache.get(url, (0.0, None))[1]
         try:
             parsed = urlsplit(url)
             if parsed.scheme != "https" and parsed.hostname not in cfg.insecure_hosts:
@@ -534,8 +545,9 @@ class HttpsigVerifier:
                 raise ValueError("directory is not a JSON object")
         except Exception as exc:  # noqa: BLE001 — any failure = unverifiable, not fatal
             logger.info("directory fetch failed url=%s: %s", url, str(exc)[:200])
-            self._cache_put(url, None, cfg.negative_cache_ttl)
-            return None
+            # The last good copy (or None) for negative_cache_ttl, then retry.
+            self._cache_put(url, stale, cfg.negative_cache_ttl)
+            return stale
         self._cache_put(url, doc, cfg.cache_ttl)
         return doc
 

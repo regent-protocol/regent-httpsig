@@ -471,6 +471,31 @@ async def test_directory_must_answer_200(monkeypatch) -> None:
     await client.aclose()
 
 
+async def test_a_failed_refetch_keeps_the_cached_keys() -> None:
+    """-01 §6.10 MUST: a directory that fails to resolve is not evidence and must
+    not evict a cached entry, or an operator's outage revokes its keys at every
+    verifier at once. A directory that resolves without the key is evidence."""
+    bot = Bot()
+    answer: dict[str, Any] = {"status": 200, "doc": bot.directory()}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(answer["status"], json=answer["doc"])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = HttpsigVerifier(HttpsigConfig(insecure_hosts=frozenset({"bot.example"}),
+                                             cache_ttl=0.0, negative_cache_ttl=0.0),
+                               http_client=client)
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    for status in (503, 404):  # the cache entry has expired; the refetch fails
+        answer["status"] = status
+        _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    answer.update(status=200, doc={"keys": []})  # resolves, key gone: evidence
+    _error(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    answer["status"] = 503  # and the empty set is now what a failure falls back to
+    _error(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    await client.aclose()
+
+
 BASE = ('"@method"', '"@authority"', '"@path"', '"signature-agent"')
 
 

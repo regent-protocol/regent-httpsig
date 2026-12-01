@@ -105,6 +105,10 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - A Web Bot Auth `keyid` selects a directory key by thumbprint, then by
   `kid` (Google-Agent's directory labels its keys with short kids); the
   reported `keyid` is always the thumbprint.
+- A failed refetch of a directory or JWKS keeps serving the last good copy
+  (-01 §6.10: a failure is not evidence and must not evict cached keys);
+  only a successful fetch replaces it. 0.7 dropped the keys on the first
+  failed refetch after `cache_ttl`.
 - A verified Web Bot Auth signature carries `claims["directory"]` (the exact
   URL the key was fetched from, query included; `agent` is the identifier
   without it) and `claims["jwk"]` (the key, RFC 7638 members).

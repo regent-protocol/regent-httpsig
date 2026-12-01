@@ -319,6 +319,9 @@ request chooses its `Signature-Agent`. regent-httpsig ships with the guard rails
   redirects never followed, anything but `200` refused, responses size-capped.
 - **Bounded caching**: per-instance TTL cache with eviction — a keyid-spam attack can't
   grow memory; failures are negative-cached so a dead origin can't be used to slow you down.
+  A failed refetch is not evidence (-01 §6.10): the last good copy of a directory keeps being
+  served until a fetch succeeds, so an operator's outage does not revoke its keys; a directory
+  that answers without a key is evidence, and that key stops verifying.
 - **One key, one keyid.** Key members are read only from canonical base64url, and `keyid` is
   the RFC 7638 thumbprint of the key that verified, in every scheme — never a label the
   signer chose. A server (`jwks_uri`) signature names its own `kid`, so `verify()` accepts
