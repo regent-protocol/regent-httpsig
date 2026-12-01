@@ -62,6 +62,12 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   instead of one generic `invalid_signature`.
 - **Directories and metadata must answer `200`** exactly; 0.7 accepted any
   2xx.
+- **A Web Bot Auth directory is served stale during an outage.** When its
+  refetch fails, the last good copy is still used for up to
+  `wba_max_stale_seconds` (600) after `cache_ttl`, so a key the operator
+  removed can verify that much longer while the directory is unreachable;
+  0.7 failed on the first failed refetch. `wba_max_stale_seconds=0`
+  restores that. AAuth issuer and server JWKS are never served stale.
 - **The SSRF guard resolves the host httpx connects to** (IDNA 2008). It
   resolved a Unicode name with Python's IDNA 2003 codec (ß -> ss), which can
   be another host than the one httpx then connected to.
@@ -138,11 +144,41 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   `Host` unless the proxy in front passes only this service's names; the
   README now says so, and tells framework-free callers to pass the URL of
   their own public origin.
-- `regent_httpsig.fastapi.verify_server_request(request)`: the non-raising
-  server-signature check behind `require_server_signature`, using the same
-  URL (`public_origins` when set). Pass it as `authenticate_ps=` to the usage
-  and revocation endpoints; the README example no longer builds the URL from
+- `regent_httpsig.fastapi.verify_server_request(request, *,
+  allowed_dwk=SERVER_DWKS)`: the non-raising server-signature check behind
+  `require_server_signature`, using the same URL (`public_origins` when
+  set); `allowed_dwk` means what it means in `verify_server()`. Pass it (or a
+  `functools.partial` of it) as `authenticate_ps=` to the usage and
+  revocation endpoints; the README example no longer builds the URL from
   `request.url`.
+
+### Upgrading from 0.7.x
+
+Check each of these; the first two can refuse requests 0.7 accepted.
+
+- **Pass the request body.** A request that has a body (passed, or by its
+  framing when not passed) and must cover `content-digest` is refused when
+  the body is not passed to `verify()`. The FastAPI layer passes it.
+- **Verify against your own origin.** Framework-free, pass `verify()` the
+  URL of your own public origin, never one built from the client's `Host`.
+  With FastAPI, set `HttpsigConfig.public_origins`; unset, the client's
+  `Host` decides `@authority` as in 0.7.
+- **Server signatures.** `verify()` accepts the `jwks_uri` scheme only from
+  `trusted_ps` (`allow_unpinned_servers=True` to reopen), and a server's
+  `keyid` is now the thumbprint (`claims["kid"]` keeps the label). For usage
+  and revocation endpoints use `authenticate_ps=verify_server_request`
+  (`allowed_dwk` to restrict the caller's document).
+- **Web Bot Auth strictness.** `@authority` (or `@target-uri`), the
+  `Signature-Agent` member and `expires` are required, `expires` has no
+  grace, keys must be canonical. Loosen with `wba_required_components` /
+  `wba_require_expires`; tighten for money as the README shows.
+- **Replay guard (new).** The protocol is final for 0.8:
+  `async first_use(key, *, until, partition) -> bool`, raising
+  `ReplayGuardFull` (or anything else) to refuse. Size
+  `InMemoryReplayGuard(max_entries, max_share)` and
+  `replay_window_seconds` for your traffic.
+- **Stale limits.** Web Bot Auth directories: `wba_max_stale_seconds`
+  (600; `0` for the 0.7 behaviour). AAuth JWKS: never stale.
 
 ### Fixed
 
