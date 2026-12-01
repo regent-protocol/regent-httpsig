@@ -20,18 +20,26 @@ C.6 asks for both retention and admission to be bounded:
 - **Retention**: with a guard configured the verifier admits a signature only
   ``replay_window_seconds`` (300 by default) after its ``created`` and asks
   the guard to remember it until ``min(expires, created + window + 1)``.
-- **Admission**: every call names a *partition* — the origin that vouches for
-  the key (the Web Bot Auth directory's origin, the AAuth issuer, the AAuth
-  server). Anyone can mint keys, keyids and JWK Set URLs under their own
-  origin, but they all land in one partition, and
-  :class:`InMemoryReplayGuard` lets one partition hold only ``max_share`` of
-  its capacity. A partition that overflows is refused; the others are not.
+- **Admission**: every call names a *partition* — the host that vouches for
+  the key (the Web Bot Auth directory's host, the AAuth issuer's, the AAuth
+  server's), lowercase, in IDNA form, without a trailing dot; scheme and port
+  ignored. Anyone can mint keys, keyids, JWK Set URLs and ports on their own
+  host, but they all land in one partition, and :class:`InMemoryReplayGuard`
+  lets one partition hold only ``max_share`` of its capacity. A partition
+  that overflows is refused; the others are not.
 
-What remains: many origins (each at its cap, all within one window) can still
-fill the whole guard, which then refuses everybody new until entries expire.
-That needs ``1 / max_share`` origins sustaining ``max_entries`` verified
-signatures per window — a volumetric attack for rate limiting in front of
-the service, not something a per-request check can stop.
+What remains:
+
+- A signer controlling many hosts (subdomains count: each is a host, and no
+  public-suffix list is consulted) takes one share per host. ``1 / max_share``
+  of them, each at its cap and all within one window, fill the whole guard,
+  which then refuses everybody new until entries expire. That takes
+  ``max_entries`` verified signatures per window — a volumetric attack for a
+  rate limit in front of the service, not something a per-request check stops.
+- Co-tenants of one shared host (object storage, a platform serving per-agent
+  JWK Sets) share one partition, so one tenant can exhaust it for the others.
+
+The knobs are ``max_share`` and ``max_entries`` here, and a rate limit in front.
 
 :class:`InMemoryReplayGuard` is **per process**: two workers or two hosts each
 accept a signature once. For more than one process implement the protocol over
@@ -82,7 +90,7 @@ class InMemoryReplayGuard:
     beyond that its new signatures raise :class:`ReplayGuardFull` and other
     partitions are unaffected. When all ``max_entries`` are live it raises for
     everybody (fail closed) — never evicting a live entry early. Size it so
-    that ``max_entries * max_share`` exceeds your busiest legitimate origin's
+    that ``max_entries * max_share`` exceeds your busiest legitimate host's
     verified requests per ``replay_window_seconds``."""
 
     def __init__(self, max_entries: int = 100_000, *, max_share: float = 0.1,

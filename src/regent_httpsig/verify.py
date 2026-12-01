@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 import re
@@ -304,13 +305,18 @@ class _KeyidOptionalVerifier(HTTPMessageVerifier):
         )
 
 
-def _origin(url: str) -> str:
-    """``scheme://host[:port]``, normalized — the replay guard's partition."""
-    located = _split_agent_url(url)
-    if located is None:
-        return url
-    parts = urlsplit(located[2])
-    return f"{parts.scheme}://{parts.netloc}"
+def _partition(url: str) -> str:
+    """The replay guard's partition: the host alone — lowercase, IDNA (ASCII)
+    form, trailing dot stripped; scheme and port ignored, so one host does not
+    become several partitions by serving on several ports or spellings."""
+    try:
+        host = urlsplit(url.strip()).hostname or ""
+    except ValueError:
+        host = ""
+    host = host.rstrip(".")
+    with contextlib.suppress(UnicodeError):  # not encodable: keep it as given
+        host = host.encode("idna").decode("ascii")
+    return host.lower() or url
 
 
 def _keys_from_jwks(doc: dict[str, Any]) -> dict[str, Ed25519PublicKey]:
@@ -824,8 +830,8 @@ class HttpsigVerifier:
         The key is the scheme, the keyid and the signature base — not the
         Signature bytes (an ECDSA signature (r, s) has a twin (r, n-s) that
         verifies too) and not the label (not signed). The partition is the
-        origin of ``vouched_by`` (the directory URL, the issuer, the server):
-        however many keys or JWK Set URLs one party mints under its origin,
+        host of ``vouched_by`` (the directory URL, the issuer, the server):
+        however many keys, JWK Set URLs or ports one party uses on its host,
         they share one partition and one cap.
 
         A replay is answered ``invalid_signature``: no Signature-Error code
@@ -839,9 +845,9 @@ class HttpsigVerifier:
         digest = hashlib.sha256(f"{scheme}\n{keyid}\n{base}".encode()).hexdigest()
         try:
             fresh = await self._replay_guard.first_use(digest, until=until,
-                                                       partition=_origin(vouched_by))
+                                                       partition=_partition(vouched_by))
         except ReplayGuardFull as exc:
-            scope = "for this origin" if exc.partition is not None else "for every origin"
+            scope = "for this host" if exc.partition is not None else "for every host"
             raise _refuse("invalid_signature",
                           f"replay guard full {scope} (signatures still valid); refused "
                           "rather than accepted unchecked") from exc

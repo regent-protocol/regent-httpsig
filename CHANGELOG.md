@@ -96,8 +96,9 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   (`.partition`), `HttpsigVerifier(replay_guard=…)`. Applied on the Web Bot
   Auth path, the AAuth jwt path and the server scheme; keyed on the scheme,
   the keyid and the signature base (not the `Signature` bytes: an ECDSA
-  signature has a twin that verifies too); partitioned by the origin that
-  vouches for the key (directory origin, issuer, server). With a guard, a
+  signature has a twin that verifies too); partitioned by the host that
+  vouches for the key (directory, issuer or server host; lowercase, IDNA,
+  no trailing dot, port ignored). With a guard, a
   signature is admitted only `HttpsigConfig.replay_window_seconds` (300)
   after `created` and remembered until `min(expires, created + 301)`. A
   replay or a full guard is `invalid_signature`. Without a guard nothing

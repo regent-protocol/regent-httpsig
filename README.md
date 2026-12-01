@@ -426,20 +426,24 @@ admits are bounded (-01 Appendix C.6):
 - **Window.** With a guard, a signature is admitted only `replay_window_seconds` (default 300)
   after its `created`, and remembered until `min(expires, created + window + 1)` — never 25
   hours.
-- **Partition.** Each signature is filed under the origin that vouches for its key: the Web
-  Bot Auth directory's origin, the AAuth issuer, or the AAuth server. Minting keys, keyids or
-  JWK Set URLs under one origin stays in one partition, and `InMemoryReplayGuard` lets one
-  partition hold at most `max_share` (default 10%) of `max_entries`. A partition over its share
-  is refused; other origins are not.
-- **What remains.** Ten origins (at the default share), each at its cap within one window, can
-  still fill the guard, which then refuses everybody new until entries expire (at most 301 s
-  later). That takes `max_entries` verified signatures per window from ten or more origins — a
-  volumetric attack to stop with rate limiting in front of the service. AAuth agents share
-  their issuer's partition, so an open issuer's agents can crowd each other out.
+- **Partition.** Each signature is filed under the host that vouches for its key: the Web Bot
+  Auth directory's host, the AAuth issuer's, or the AAuth server's — lowercase, IDNA form,
+  trailing dot stripped, port and scheme ignored. Minting keys, keyids, JWK Set URLs or ports on
+  one host stays in one partition, and `InMemoryReplayGuard` lets one partition hold at most
+  `max_share` (default 10%) of `max_entries`. A partition over its share is refused; other
+  hosts are not.
+- **What remains.** No public-suffix list is consulted, so every subdomain is its own host: a
+  signer controlling many subdomains takes one share per subdomain, and ten of them (at the
+  default share), each at its cap within one window, can still fill the guard, which then
+  refuses everybody new until entries expire (at most 301 s later). That takes `max_entries`
+  verified signatures per window — a volumetric attack. In the other direction, co-tenants of
+  one shared host (object storage, a platform serving per-agent JWK Sets) share one partition,
+  and one tenant can exhaust it for the others; so can the agents of one open AAuth issuer.
+  The knobs are `max_share` and `max_entries`, and a rate limit in front of the service.
 
 `InMemoryReplayGuard` is **per process** and never evicts a live entry: when a partition or the
 whole guard is full it refuses (fail closed). Size it so that `max_entries * max_share` covers
-your busiest legitimate origin's verified requests per window. For more than one process,
+your busiest legitimate host's verified requests per window. For more than one process,
 implement the `ReplayGuard` protocol over a shared store:
 
 ```python

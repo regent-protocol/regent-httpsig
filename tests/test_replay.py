@@ -141,7 +141,7 @@ async def test_issue2_replay_is_refused_with_a_guard(monkeypatch) -> None:
     err = _error(await verifier.verify_detailed("GET", FIXTURE_URL, FIXTURE))
     assert err.code == "invalid_signature" and "already used" in err.detail
     assert [c[1] for c in guard.calls] == [1790900060] * 2  # kept until `expires`
-    assert guard.calls[0][2] == "https://agent.example"  # the partition: the directory origin
+    assert guard.calls[0][2] == "agent.example"  # the partition: the directory host
     # Relabelling the member does not make it new: the label is not signed.
     relabelled = {k: v.replace("sig1=", "other=", 1) if k != "Signature-Agent" else v
                   for k, v in FIXTURE.items()}
@@ -268,7 +268,7 @@ async def test_aauth_replay_is_refused_with_the_closest_existing_code(monkeypatc
     assert err.code == "invalid_signature" and "already used" in err.detail
     assert err.headers() == {"Signature-Error": "error=invalid_signature"}
     assert guard.calls[0][1] == now + 60 + 1  # the end of the 60-second `created` window
-    assert guard.calls[0][2] == ISS  # the partition: the issuer
+    assert guard.calls[0][2] == "issuer.example"  # the partition: the issuer host
 
 
 async def test_aauth_ecdsa_signature_rewritten_is_still_a_replay(monkeypatch) -> None:
@@ -408,10 +408,68 @@ async def test_aauth_agents_of_one_issuer_share_one_cap(monkeypatch) -> None:
     assert isinstance(await verifier.verify_detailed("POST", URL, h), VerifiedSignature)
 
 
-async def test_what_remains_many_origins_can_fill_the_whole_guard(monkeypatch) -> None:
-    """Not prevented, only made expensive: as many origins as the share allows
-    (10 at the default), each at its cap within one replay window, fill the
-    guard, and then it refuses everybody new until entries expire (≤ 301 s)."""
+async def test_ten_ports_of_one_host_are_one_partition(monkeypatch) -> None:
+    """Re-review finding: with the partition at scheme://host:port, one host
+    serving TLS on ten ports was ten partitions — at max_share=0.1 the whole
+    guard. The partition is the host alone: ports, case and a trailing dot do
+    not make another one."""
+    from test_web_bot_auth import Bot, wba_sign
+
+    attacker, victim = Bot(), Bot()
+    spellings = [f"https://attacker.example:{8440 + i}" for i in range(8)]
+    spellings += ["https://ATTACKER.example", "https://attacker.example."]
+    docs = {f"{s.lower()}/.well-known/http-message-signatures-directory": attacker.directory()
+            for s in spellings}
+    docs[BOT_DIR] = victim.directory()
+    verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard(max_entries=100))
+    now = int(time.time())
+    accepted = 0
+    for s in spellings:
+        for n in range(10):
+            h = wba_sign(attacker, "GET", URL, agent=f'"{s}"', created=now, expires=now + 60,
+                         nonce=f"{s}{n}")
+            accepted += isinstance(await verifier.verify_detailed("GET", URL, h),
+                                   VerifiedSignature)
+    assert accepted == 10  # one host, one share of the guard
+    legit = wba_sign(victim, "GET", URL, created=now, expires=now + 60)
+    assert isinstance(await verifier.verify_detailed("GET", URL, legit), VerifiedSignature)
+
+
+def test_partition_is_the_host_alone() -> None:
+    from regent_httpsig.verify import _partition
+
+    assert {_partition(u) for u in (
+        "https://bücher.example", "https://XN--BCHER-KVA.example.", "https://bücher.example:8443",
+        "http://xn--bcher-kva.example/agents/1/jwks.json",
+    )} == {"xn--bcher-kva.example"}
+
+
+async def test_what_remains_co_tenants_of_one_host_share_a_partition(monkeypatch) -> None:
+    """Not prevented, documented: -01 lets a JWK Set live at any path, but the
+    partition is the host, so tenants of one shared host (object storage, a
+    platform serving per-agent JWK Sets) share one share of the guard, and one
+    of them can exhaust it for the others."""
+    from test_web_bot_auth import Bot, wba_sign
+
+    attacker, victim = Bot(), Bot()
+    host = "https://agents.platform.example"
+    docs = {f"{host}/t/attacker/jwks.json": attacker.directory(),
+            f"{host}/t/victim/jwks.json": victim.directory()}
+    verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard(max_entries=100))
+    covered = ('"@authority"', '"signature-agent";key="sig1"')
+    for n in range(10):
+        h = wba_sign(attacker, "GET", URL, agent=f'sig1="{host}/t/attacker/jwks.json"',
+                     covered=covered, nonce=str(n))
+        assert isinstance(await verifier.verify_detailed("GET", URL, h), VerifiedSignature)
+    h = wba_sign(victim, "GET", URL, agent=f'sig1="{host}/t/victim/jwks.json"', covered=covered)
+    assert "for this host" in _error(await verifier.verify_detailed("GET", URL, h)).detail
+
+
+async def test_what_remains_many_hosts_can_fill_the_whole_guard(monkeypatch) -> None:
+    """Not prevented, only made expensive: as many hosts as the share allows (10
+    at the default — subdomains count, each is a host), each at its cap within
+    one replay window, fill the guard, and then it refuses everybody new until
+    entries expire (≤ 306 s)."""
     from test_web_bot_auth import Bot, wba_sign
 
     origins = [f"https://a{i}.attacker.example" for i in range(10)]
