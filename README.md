@@ -261,9 +261,11 @@ app.add_middleware(
 ```
 
 The only thing the library cannot do for you is pricing (`price_fn`) — that
-is your domain. The budgets draft lists regent-httpsig among its
-implementations in progress
-([draft-hardt-aauth-budgets-00 §22.1](https://datatracker.ietf.org/doc/html/draft-hardt-aauth-budgets-00#section-22.1)).
+is your domain. Under Implementations in Progress,
+[draft-hardt-aauth-budgets-00 §22.1](https://datatracker.ietf.org/doc/html/draft-hardt-aauth-budgets-00#section-22.1)
+lists Regent Protocol's deployment and names regent-httpsig as its open-source resource/PS
+middleware; the draft's description is of that deployment as of the draft's date, not of
+this release.
 
 **The August 20 additions** are covered too:
 
@@ -442,7 +444,8 @@ admits are bounded (-01 Appendix C.6):
 - **What remains.** No public-suffix list is consulted, so every subdomain is its own host: a
   signer controlling many subdomains takes one share per subdomain, and ten of them (at the
   default share), each at its cap within one window, can still fill the guard, which then
-  refuses everybody new until entries expire (at most 301 s later). That takes `max_entries`
+  refuses everybody new until entries expire (at most 306 s later: the 300-second window, the
+  5 seconds `created` may be ahead of your clock, and one). That takes `max_entries`
   verified signatures per window — a volumetric attack. In the other direction, co-tenants of
   one shared host (object storage, a platform serving per-agent JWK Sets) share one partition,
   and one tenant can exhaust it for the others; so can the agents of one open AAuth issuer.
@@ -482,6 +485,10 @@ window.
   checked; known test keys are not refused (-01 §6.8, a SHOULD); directories are cached for a
   fixed `cache_ttl`, not by their `Cache-Control`, and an unknown keyid does not trigger a
   refetch; the directory's media type is not checked.
+- Identifiers are normalised as URIs only (RFC 3986), with no IRI mapping: a path written with
+  non-ASCII characters and the same path percent-encoded are two identifiers. `Signature-Agent`
+  values are ASCII by construction, so this matters only for URLs you configure yourself
+  (`trusted_agents`, `public_origins`): write them percent-encoded.
 - `EgressSigner` still sends the legacy sf-string `Signature-Agent`, which -01 keeps only for
   migration (signers MUST send the dictionary form). It is what OpenAI's Cloud browser sends.
 - The in-memory replay guard is per process (see [Replay](#replay)).
