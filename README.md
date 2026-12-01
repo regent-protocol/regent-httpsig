@@ -252,6 +252,9 @@ from regent_httpsig import HttpsigConfig, HttpsigVerifier
 verifier = HttpsigVerifier(HttpsigConfig(
     trusted_agents=frozenset({"https://chatgpt.com", "https://operator.openai.com"}),
     max_age_hours=25,              # Web Bot Auth: reject signatures created earlier than this
+    wba_required_components=("@authority", "signature-agent"),  # Web Bot Auth: -01 minimum
+    wba_require_expires=True,      # Web Bot Auth: -01 makes `expires` a MUST
+    wba_max_validity_seconds=None, # Web Bot Auth: cap on expires - created (None = no cap)
     signature_window_seconds=60,   # AAuth -11: the `created` window (advertise as signature_window)
     resource_url="https://api.example",                    # accept person / auth tokens for us
     trusted_ps={"https://ps.example": ""},                 # pinned issuers ("" = discover the JWKS)
@@ -260,6 +263,24 @@ verifier = HttpsigVerifier(HttpsigConfig(
 ```
 
 Pass your app's shared client to reuse its pool: `HttpsigVerifier(http_client=my_async_client)`.
+
+**Web Bot Auth defaults are the draft's minimum, not a payment profile.** Under -01 a signature
+must cover `@authority` (or `@target-uri`) and its `Signature-Agent` member, and carry
+`expires`; `expires` has no grace and `created` may be at most 5 seconds ahead of your clock.
+Such a signature is valid for any method, path and body sent to your host until it expires
+(-01 §5.2 says so itself). If a verified Web Bot Auth request can move money or change state,
+set at least:
+
+```python
+HttpsigConfig(
+    wba_required_components=("@method", "@authority", "@path", "signature-agent",
+                             "content-digest"),   # bind method, path and (when present) body
+    wba_max_validity_seconds=300,                  # at most 5 minutes between created and expires
+)
+```
+
+and pass the request body to `verify()` (the FastAPI layer does), plus a replay guard. Signers
+that cover less are then refused with `invalid_input` and the list of components you require.
 
 ## Honest limitations
 

@@ -5,12 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-__all__ = ["AAUTH_REQUIRED_COMPONENTS", "HttpsigConfig"]
+__all__ = ["AAUTH_REQUIRED_COMPONENTS", "WBA_REQUIRED_COMPONENTS", "HttpsigConfig"]
 
 # AAuth -11 §11.3.3.1: what every agent signature MUST cover. A request with a
 # body to a PS/AS/revocation endpoint additionally covers content-digest and
 # content-type; the verifier adds those when it is handed the body.
 AAUTH_REQUIRED_COMPONENTS: tuple[str, ...] = ("@method", "@authority", "@path", "signature-key")
+
+# draft-ietf-webbotauth-httpsig-protocol-01 §5.2: what every Web Bot Auth
+# signature MUST cover — @authority (or @target-uri, which contains it) and the
+# Signature-Agent member the signature is attributed to. Nothing more is
+# required by the draft; @method/@path are SHOULD-level "narrowing" components.
+WBA_REQUIRED_COMPONENTS: tuple[str, ...] = ("@authority", "signature-agent")
 
 
 @dataclass(frozen=True)
@@ -19,14 +25,32 @@ class HttpsigConfig:
 
     Defaults are production-safe and, on the AAuth path, follow -11 as
     published: a 60-second ``created`` window, fully-specified algorithms only,
-    no clock-skew tolerance on ``exp``. Web Bot Auth keeps its own, looser age
-    rule (``max_age_hours``) because that profile defines no window."""
+    no clock-skew tolerance on ``exp``. On the Web Bot Auth path they are what
+    draft-ietf-webbotauth-httpsig-protocol-01 requires and no more: a relying
+    party that moves money tightens ``wba_required_components`` and
+    ``wba_max_validity_seconds`` itself (see the README)."""
 
     # Origins/issuers you additionally mark as trusted (``VerifiedSignature.trusted``).
     # Verification itself never depends on this — it only annotates the result.
     trusted_agents: frozenset[str] = field(default_factory=frozenset)
     # Web Bot Auth only: reject signatures created earlier than this many hours ago.
     max_age_hours: int = 25
+    # Web Bot Auth: covered components every signature must include. "@authority",
+    # "@path", "@query" and "@scheme" are also satisfied by "@target-uri" (which
+    # contains them; -01 §5.2 accepts either). "signature-agent" means the member
+    # the signature is attributed to and is required whether listed or not
+    # (-01 §5.2.2: never attribute a signature to a member it does not cover).
+    # "content-digest" / "content-type" apply only to a request with a body and
+    # need the body passed to verify(); the digest is then checked. For money:
+    # ("@method", "@authority", "@path", "signature-agent", "content-digest").
+    wba_required_components: tuple[str, ...] = WBA_REQUIRED_COMPONENTS
+    # Web Bot Auth: -01 §5.2 makes `expires` a MUST. False accepts signatures
+    # without it (their age is then bounded by max_age_hours only).
+    wba_require_expires: bool = True
+    # Web Bot Auth: the longest `expires - created` accepted, in seconds (without
+    # `expires`: the longest age of `created`). None = no bound beyond
+    # max_age_hours; -01 only RECOMMENDS at most 24 hours. For money: 300.
+    wba_max_validity_seconds: int | None = None
     # AAuth -11 §11.3.4 step 3: the signature validity window for `created`, in
     # seconds. Older than the window → invalid_signature; further ahead of our
     # clock → clock_skew. The same window bounds a token's `iat` (§11.5.2).

@@ -3,13 +3,17 @@
 Two schemes are accepted side by side (both ride the same ``Signature`` /
 ``Signature-Input`` headers; the difference is where the public key comes from):
 
-- **Web Bot Auth** (draft-meunier-web-bot-auth-architecture): the agent's
-  operator publishes an Ed25519 JWKS at
-  ``{Signature-Agent}/.well-known/http-message-signatures-directory`` and signs
-  every request with ``tag="web-bot-auth"``. OpenAI's agents sign all their
-  traffic this way today. Both wire forms of ``Signature-Agent`` are accepted:
-  the draft -05 sf-dictionary (covered with ``;key=``) and the legacy bare
-  sf-string OpenAI ships.
+- **Web Bot Auth** (draft-ietf-webbotauth-httpsig-protocol-01): the agent
+  signs with ``tag="web-bot-auth"`` and names, in ``Signature-Agent``, where
+  its Ed25519 JWK Set is published. Both wire forms of ``Signature-Agent`` are
+  accepted: the sf-dictionary (a member covered with ``;key=``) and the legacy
+  bare sf-string OpenAI's Cloud browser sends. A bare origin
+  (``"https://chatgpt.com"``) resolves to
+  ``{origin}/.well-known/http-message-signatures-directory`` as in every draft
+  before -01; any other URL is fetched directly as the JWK Set (-01 §5.5).
+  The signature must cover ``@authority`` (or ``@target-uri``) and the member
+  it is attributed to, and carry ``expires`` (-01 §5.2); ``expires`` has no
+  grace.
 - **AAuth** (draft-hardt-oauth-aauth-protocol-11): the agent carries a JWT in
   the ``Signature-Key`` header under the ``jwt`` scheme — an agent token
   (``typ: aa-agent+jwt``), a person token (``aa-person+jwt``) or an auth token
@@ -61,9 +65,10 @@ from regent_httpsig.sfv import (
     DictKeyComponentResolver,
     Message,
     StaticKeyResolver,
-    parse_signature_agent,
+    parse_covered_components,
     parse_signature_input,
     parse_signature_key,
+    signature_agent_member,
 )
 
 __all__ = [
@@ -79,6 +84,12 @@ logger = logging.getLogger("regent_httpsig")
 
 WBA_TAG = "web-bot-auth"
 WBA_DIRECTORY_PATH = "/.well-known/http-message-signatures-directory"
+# Web Bot Auth: how far `created` may be ahead of our clock (the upstream
+# library's tolerance, kept). `expires` gets none.
+WBA_CLOCK_SKEW_SECONDS = 5
+# Components @target-uri contains, so covering it covers them (-01 §5.2).
+_TARGET_URI_PARTS = frozenset({"@scheme", "@authority", "@path", "@query"})
+_BODY_COMPONENTS = ("content-digest", "content-type")
 AAUTH_METADATA_PATH = "/.well-known/aauth-agent.json"
 AAUTH_PERSON_METADATA_PATH = "/.well-known/aauth-person.json"
 AAUTH_JWT_TYP = "aa-agent+jwt"
@@ -100,6 +111,49 @@ _ALG_TABLE: dict[str, tuple[str, str, str | None]] = {
 }
 
 RevocationCheck = Callable[[str, str], Awaitable[bool]]
+
+
+def _now() -> int:
+    """The verifier's clock in whole seconds — the one place time is read, so
+    every `created`/`expires`/`exp` decision uses the same instant."""
+    return int(time.time())
+
+
+def _covers(covered: list[str], component: str, *, target_uri: bool = False) -> bool:
+    if component in covered:
+        return True
+    return target_uri and component in _TARGET_URI_PARTS and "@target-uri" in covered
+
+
+def _split_agent_url(value: str) -> tuple[str, str, str] | None:
+    """A ``Signature-Agent`` URL → ``(scheme, fetch URL, identifier)``, or None
+    when it is not an absolute http(s) URL with a host and no userinfo.
+
+    A bare origin (empty path or ``/``) and the well-known directory URL itself
+    both resolve to ``{origin}/.well-known/http-message-signatures-directory``
+    and are identified by the origin — what every Web Bot Auth signer sends
+    today, and the identifier 0.7 reported. Any other URL is the JWK Set itself
+    (-01 §5.5), identified by the URL without its query. Identifiers are
+    normalized (scheme and host lowercase, default port dropped) so one key set
+    is not reported under several spellings."""
+    try:
+        parts = urlsplit(value.strip())
+        scheme = parts.scheme.lower()
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in ("https", "http") or not host or "@" in parts.netloc:
+        return None
+    default = 443 if scheme == "https" else 80
+    hostport = f"[{host}]" if ":" in host else host
+    if port is not None and port != default:
+        hostport += f":{port}"
+    origin = f"{scheme}://{hostport}"
+    if parts.path in ("", "/", WBA_DIRECTORY_PATH):
+        return scheme, origin + WBA_DIRECTORY_PATH, origin
+    fetch = origin + parts.path + (f"?{parts.query}" if parts.query else "")
+    return scheme, fetch, origin + parts.path
 
 
 def _register_fully_specified_algs() -> None:
@@ -195,9 +249,10 @@ class _KeyidOptionalParams(dict):  # type: ignore[type-arg]
 
 class _KeyidOptionalVerifier(HTTPMessageVerifier):
     def validate_created_and_expires(self, sig_input: Any, max_age: Any = None) -> None:
-        """No-op: the -11 window (`created` ± signature_window, `expires`) was
-        judged in ``_check_signature_input`` with the draft's own error codes;
-        the upstream 5-second skew rule must not pre-empt them."""
+        """No-op: `created` and `expires` were judged in ``_check_signature_input``
+        (the -11 window on the AAuth path, the -01 rules on the Web Bot Auth
+        path) with the drafts' own error codes. The upstream rule — 5 seconds
+        of skew applied to `expires` too — must not pre-empt or loosen them."""
 
     def _verify_one(self, *, label: Any, sig_input: Any, signature: Any,
                     message: Any, max_age: Any) -> Any:
@@ -304,19 +359,18 @@ class HttpsigVerifier:
     ) -> VerifiedSignature | VerificationError | None:
         """Like :meth:`verify`, but a failure comes back as a
         :class:`VerificationError` (``None`` only when no ``Signature`` header is
-        present at all). ``body`` enables the -11 body-coverage rule: when
-        given and non-empty, ``content-digest`` and ``content-type`` must be
-        covered and the digest must match."""
+        present at all). ``body`` enables the body rules: on the AAuth path,
+        when given and non-empty, ``content-digest`` and ``content-type`` must be
+        covered (-11); on the Web Bot Auth path ``content-digest`` must be
+        covered when ``wba_required_components`` lists it. Whenever a covered
+        ``Content-Digest`` and the body are both present, the digest must match."""
         hdrs = {str(k): str(v) for k, v in headers.items()}
         if not any(k.lower() == "signature" for k in hdrs):
             return None
         try:
             if any(k.lower() == "signature-key" for k in hdrs):
                 return await self._verify_signature_key(method, url, hdrs, body)
-            result = await self._verify_web_bot_auth(method, url, hdrs)
-            if result is None:
-                return VerificationError("invalid_signature",
-                                         "Web Bot Auth signature did not verify")
+            result = await self._verify_web_bot_auth(method, url, hdrs, body)
             logger.info("httpsig verified scheme=%s agent=%s keyid=%s trusted=%s",
                         result.scheme, result.agent, result.keyid[:16], result.trusted)
             return result
@@ -399,7 +453,8 @@ class HttpsigVerifier:
                 follow_redirects=False,
                 headers={"accept": "application/json"},
             )
-            resp.raise_for_status()
+            if resp.status_code != 200:  # -01 §5.5: anything else is a discovery failure
+                raise ValueError(f"status {resp.status_code}, not 200")
             if len(resp.content) > cfg.max_directory_bytes:
                 raise ValueError("directory too large")
             doc = resp.json()
@@ -451,47 +506,63 @@ class HttpsigVerifier:
     # ── Web Bot Auth ─────────────────────────────────────────────────────────
 
     async def _verify_web_bot_auth(
-        self, method: str, url: str, headers: dict[str, str]
-    ) -> VerifiedSignature | None:
-        message = Message(method, url, headers)
-        agent_header = message.headers.get("signature-agent")
-        if not agent_header:
-            return None  # no directory to verify against — can't establish identity
-        origin = parse_signature_agent(agent_header)
-        if not origin or not origin.startswith(("https://", "http://")):
-            return None
-        directory = await self._fetch_json(origin.rstrip("/") + WBA_DIRECTORY_PATH)
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None,
+    ) -> VerifiedSignature:
+        """draft-ietf-webbotauth-httpsig-protocol-01 §5.4: the first signature
+        tagged ``web-bot-auth`` is checked on its own — components and times
+        first (no fetch for a signature that would be refused anyway), then
+        the covered ``Signature-Agent`` member is resolved, then the math."""
+        inputs = parse_signature_input(_header(headers, "signature-input"))
+        label = next((lbl for lbl, (_, p) in inputs.items() if p.get("tag") == WBA_TAG), None)
+        if label is None:
+            raise _refuse("invalid_signature", f'no signature is tagged "{WBA_TAG}"')
+        params = self._check_signature_input(headers, label, body, wba=True)
+        keyid = params.get("keyid")
+        if not isinstance(keyid, str) or not keyid:
+            raise _refuse("invalid_signature", "keyid parameter is required")
+        fetch_url, agent = self._wba_directory(headers, label)
+        directory = await self._fetch_json(fetch_url)
         if not directory:
-            return None
-        keys = _keys_from_jwks(directory)
-        if not keys:
-            return None
+            raise _refuse("invalid_signature", f"key directory {fetch_url} is unavailable")
+        key = _keys_from_jwks(directory).get(keyid)
+        if key is None:
+            raise _refuse("invalid_signature", f"keyid {keyid[:16]}… is not in {fetch_url}")
+        await self._verify_pop(method, url, headers, label, key, ED25519,
+                               "Web Bot Auth signature failed", tag=WBA_TAG)
+        trusted = any((_split_agent_url(t) or ("", "", t))[2] == agent
+                      for t in self.config.trusted_agents)
+        return VerifiedSignature(scheme=WBA_TAG, agent=agent, keyid=keyid,
+                                 trusted=trusted, label=label)
 
-        verifier = HTTPMessageVerifier(
-            signature_algorithm=ED25519,
-            key_resolver=StaticKeyResolver(keys),
-            component_resolver_class=DictKeyComponentResolver,
-        )
-        try:
-            results = await asyncio.to_thread(
-                verifier.verify,
-                message,
-                max_age=timedelta(hours=self.config.max_age_hours),
-                expect_tag=WBA_TAG,
-            )
-        except Exception as exc:  # noqa: BLE001 — invalid signature = unverified
-            logger.info("web-bot-auth invalid agent=%s: %s", origin, str(exc)[:200])
-            return None
-        if not results:
-            return None
-        res = results[0]
-        return VerifiedSignature(
-            scheme=WBA_TAG,
-            agent=origin,
-            keyid=str(res.parameters.get("keyid", "")),
-            trusted=origin in self.config.trusted_agents,
-            label=str(res.label),
-        )
+    def _wba_directory(self, headers: dict[str, str], label: str) -> tuple[str, str]:
+        """-01 §5.2.1/§5.2.2: the ``Signature-Agent`` member this signature
+        covers → ``(fetch URL, identifier)``. Never "the first member": a
+        signature is attributed only to a member it covers. The member keyed
+        by the signature's own label wins; the legacy bare String counts as one
+        member covered by ``"signature-agent"`` without ``;key=``."""
+        field_value = _header(headers, "signature-agent")
+        covered = [p for name, p in parse_covered_components(
+            _header(headers, "signature-input")).get(label, []) if name == "signature-agent"]
+        keys = [str(p["key"]) for p in covered if "key" in p]
+        candidates: list[str | None] = sorted(keys, key=lambda k: k != label)
+        if any("key" not in p for p in covered):  # the whole field is covered
+            candidates += [None, label]
+        member = next((m for k in candidates
+                       if (m := signature_agent_member(field_value, k)) is not None), None)
+        if member is None:
+            raise _refuse("invalid_input",
+                          "signature covers no usable Signature-Agent member (an https URL "
+                          "string, no parameters)", required_input=self._wba_required())
+        located = _split_agent_url(member)
+        host = urlsplit(member.strip()).hostname
+        if located is None or (located[0] != "https" and host not in self.config.insecure_hosts):
+            raise _refuse("invalid_key", "Signature-Agent is not an https URL with a host "
+                                         "and no userinfo")
+        return located[1], located[2]
+
+    def _wba_required(self) -> tuple[str, ...]:
+        required = tuple(self.config.wba_required_components)
+        return required if "signature-agent" in required else (*required, "signature-agent")
 
     # ── AAuth: the Signature-Key header (§11.3) ──────────────────────────────
 
@@ -517,55 +588,93 @@ class HttpsigVerifier:
                       accept_schemes=AAUTH_ACCEPT_SCHEMES)
 
     def _check_signature_input(
-        self, headers: dict[str, str], label: str, body: bytes | None,
-    ) -> None:
-        """§11.3.3.1 covered components, §11.3.4 step 3 `created` window, `expires`."""
+        self, headers: dict[str, str], label: str, body: bytes | None, *, wba: bool = False,
+    ) -> dict[str, Any]:
+        """Covered components and times of signature ``label``; returns its params.
+
+        One check, two profiles. AAuth -11: §11.3.3.1 components (+ the body
+        components when there is a body), §11.3.4 step 3 ``created`` window.
+        Web Bot Auth -01 §5.2: ``wba_required_components`` (``@target-uri``
+        standing in for the parts it contains), ``created`` at most
+        ``WBA_CLOCK_SKEW_SECONDS`` ahead and at most ``max_age_hours`` old,
+        ``expires`` required by default, ``wba_max_validity_seconds``. Both:
+        no grace on ``expires`` (refused at or after it), and a covered
+        ``Content-Digest`` is checked against the body when the body is given."""
         inputs = parse_signature_input(_header(headers, "signature-input"))
         if label not in inputs:
             raise _refuse("invalid_signature", f"Signature-Input has no member {label!r}")
         covered, params = inputs[label]
-        required = list(self.config.required_components)
+        cfg = self.config
         has_body = bool(body) or bool(_header(headers, "content-digest"))
-        if has_body:
-            required += ["content-digest", "content-type"]
-        missing = [c for c in required if c not in covered]
+        if wba:
+            required = [c for c in self._wba_required() if c not in _BODY_COMPONENTS or has_body]
+        else:
+            required = list(cfg.required_components)
+            if has_body:
+                required += list(_BODY_COMPONENTS)
+        missing = [c for c in required if not _covers(covered, c, target_uri=wba)]
         if missing:
             raise _refuse("invalid_input", f"signature does not cover {', '.join(missing)}",
                           required_input=tuple(required))
-        now = int(time.time())
-        window = int(self.config.signature_window_seconds)
-        created = params.get("created")
+        now = _now()
+        created, expires = params.get("created"), params.get("expires")
         if not isinstance(created, int):
             raise _refuse("invalid_signature", "created parameter is required")
-        if created > now + window:
-            raise _refuse("clock_skew", "signature created ahead of the server's clock")
-        if created < now - window:
-            raise _refuse("invalid_signature", "signature created outside the validity window")
-        expires = params.get("expires")
-        if isinstance(expires, int) and expires < now:
+        if expires is not None and not isinstance(expires, int):
+            raise _refuse("invalid_signature", "expires parameter is not an integer")
+        if wba:
+            self._check_wba_times(created, expires, now)
+        else:
+            window = int(cfg.signature_window_seconds)
+            if created > now + window:
+                raise _refuse("clock_skew", "signature created ahead of the server's clock")
+            if created < now - window:
+                raise _refuse("invalid_signature",
+                              "signature created outside the validity window")
+        if expires is not None and expires <= now:
             raise _refuse("invalid_signature", "signature has expired")
-        if body:
+        if body and "content-digest" in covered:
             digest = _header(headers, "content-digest")
             expected = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
             if digest.replace(" ", "") != expected:
                 raise _refuse("invalid_signature", "Content-Digest does not match the body")
+        return params
+
+    def _check_wba_times(self, created: int, expires: int | None, now: int) -> None:
+        cfg = self.config
+        if created > now + WBA_CLOCK_SKEW_SECONDS:
+            raise _refuse("clock_skew", "signature created ahead of the server's clock")
+        if created < now - int(cfg.max_age_hours) * 3600:
+            raise _refuse("invalid_signature",
+                          f"signature created more than {cfg.max_age_hours} hours ago")
+        limit = cfg.wba_max_validity_seconds
+        if expires is None:
+            if cfg.wba_require_expires:
+                raise _refuse("invalid_signature", "expires parameter is required")
+            if limit is not None and now - created > limit:
+                raise _refuse("invalid_signature", f"signature is older than {limit} s")
+        elif limit is not None and expires - created > limit:
+            raise _refuse("invalid_signature",
+                          f"signature validity {expires - created} s exceeds {limit} s")
 
     async def _verify_pop(
         self, method: str, url: str, headers: dict[str, str], label: str,
-        key: Any, algorithm: Any, detail: str,
+        key: Any, algorithm: Any, detail: str, *, tag: str | None = None,
     ) -> None:
-        """Verify the HTTP Message Signature labelled ``label`` with ``key``."""
+        """Verify the HTTP Message Signature labelled ``label`` with ``key``
+        (with ``tag``: only that signature, which must carry the tag)."""
         message = Message(method, url, headers)
         verifier = _KeyidOptionalVerifier(
             signature_algorithm=algorithm,
             key_resolver=StaticKeyResolver({}, default=key),
             component_resolver_class=DictKeyComponentResolver,
         )
+        selection: dict[str, Any] = {"expect_tag": tag, "expect_label": label} if tag else {}
         try:
-            # created/expires were judged above against the -11 window; the
-            # library's own max_age is set wide so it cannot pre-empt our codes.
+            # created/expires were judged in _check_signature_input with our own
+            # codes; the library's max_age is set wide so it cannot pre-empt them.
             results = await asyncio.to_thread(
-                verifier.verify, message, max_age=timedelta(days=365),
+                verifier.verify, message, max_age=timedelta(days=365), **selection,
             )
         except Exception as exc:  # noqa: BLE001
             raise _refuse("invalid_signature", f"{detail}: {str(exc)[:120]}") from exc
@@ -676,7 +785,7 @@ class HttpsigVerifier:
             )
         except Exception as exc:  # noqa: BLE001
             raise _refuse("invalid_jwt", f"token does not verify: {str(exc)[:120]}") from exc
-        now = int(time.time())
+        now = _now()
         window = int(cfg.signature_window_seconds)
         try:
             exp, iat = int(claims["exp"]), int(claims["iat"])

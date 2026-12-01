@@ -184,6 +184,28 @@ async def test_aauth_body_must_be_covered_and_match(monkeypatch: pytest.MonkeyPa
     assert err.required_input[-2:] == ("content-digest", "content-type")
 
 
+@pytest.mark.parametrize(("expires_in", "verified"), [(1, True), (0, False)])
+async def test_aauth_signature_expires_has_no_grace(
+    monkeypatch: pytest.MonkeyPatch, expires_in: int, verified: bool,
+) -> None:
+    """A signature checked at its `expires` second is refused (0.7.x refused only
+    after it); one second before, it verifies. Same rule as Web Bot Auth."""
+    import regent_httpsig.verify as verify_mod
+    from regent_httpsig.sign import sign_request
+
+    issuer_priv, issuer_jwk = _issuer_pair()
+    agent = EgressSigner(seed=generate_seed(), signature_agent=ISS)
+    token = _agent_token(issuer_priv, agent)
+    now = int(time.time())
+    monkeypatch.setattr(verify_mod, "_now", lambda: now)
+    headers = sign_request(agent._key, "POST", URL,
+                           {"Host": "api.example", "Signature-Key": f'sig=jwt;jwt="{token}"'},
+                           covered=("@method", "@authority", "@path", "signature-key"),
+                           created=now, expires=now + expires_in)
+    result = await _verifier(_docs(issuer_jwk), monkeypatch).verify_detailed("POST", URL, headers)
+    assert isinstance(result, VerifiedSignature) is verified, result
+
+
 async def test_aauth_created_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """§11.3.4 step 3: older than the window → invalid_signature; ahead of our
     clock by more than the window → clock_skew; inside it → accepted."""

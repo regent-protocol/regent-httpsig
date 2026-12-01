@@ -5,8 +5,10 @@ Contains the pieces the upstream library is missing for the AI-agent profiles:
 - :class:`DictKeyComponentResolver` — RFC 9421 §2.1.2 ``;key=`` dictionary-member
   selection (needed for the current Web Bot Auth ``"signature-agent";key="agent2"``
   covered component; upstream resolves whole header values only).
-- :func:`parse_signature_agent` — both wire forms of ``Signature-Agent``:
-  the draft -05 sf-dictionary AND the legacy bare sf-string OpenAI ships today.
+- :func:`signature_agent_member` — both wire forms of ``Signature-Agent``:
+  the sf-dictionary of draft-ietf-webbotauth-httpsig-protocol-01 AND the legacy
+  bare sf-string OpenAI ships today; :func:`parse_covered_components` tells
+  which member a signature covers.
 - :class:`Message` / :class:`StaticKeyResolver` — the minimal request shape and
   key resolution the verifier needs.
 """
@@ -46,10 +48,12 @@ __all__ = [
     "build_aauth_budget_header",
     "build_aauth_requirement",
     "build_person_token_requirement",
+    "parse_covered_components",
     "parse_signature_agent",
     "parse_signature_input",
     "parse_signature_key",
     "parse_signature_key_header",
+    "signature_agent_member",
 ]
 
 # The library ships no explicit re-exports (strict mypy: attr-defined) — alias once.
@@ -115,8 +119,10 @@ class StaticKeyResolver(HTTPSignatureKeyResolver):
 
 
 def parse_signature_agent(value: str) -> str | None:
-    """Extract the directory origin from ``Signature-Agent`` — sf-dictionary
-    (draft -05) or bare sf-string (legacy, what OpenAI sends)."""
+    """The first URL in ``Signature-Agent`` — sf-dictionary (draft -05 and later)
+    or bare sf-string (legacy, what OpenAI sends). A convenience for logging:
+    the verifier itself attributes a signature only to the member that
+    signature covers (:func:`signature_agent_member`), never to "the first"."""
     value = value.strip()
     if not value:
         return None
@@ -189,6 +195,61 @@ def parse_signature_input(value: str) -> dict[str, tuple[list[str], dict[str, An
     except Exception:  # noqa: BLE001
         return {}
     return out
+
+
+def parse_covered_components(value: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+    """``Signature-Input`` → ``{label: [(component identifier, its parameters)]}``.
+    Unlike :func:`parse_signature_input` the component parameters are kept —
+    ``"signature-agent";key="sig1"`` → ``("signature-agent", {"key": "sig1"})`` —
+    which is how a verifier learns which ``Signature-Agent`` member a signature
+    covers. Malformed header → ``{}``."""
+    out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    try:
+        node = SFDictionary()
+        node.parse(value.encode())
+        for label, member in node.items():
+            items = list(member) if hasattr(member, "data") else []
+            out[str(label)] = [
+                (str(_plain(getattr(item, "value", item))),
+                 {str(k): _plain(v) for k, v in getattr(item, "params", {}).items()})
+                for item in items
+            ]
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+def signature_agent_member(value: str, key: str | None) -> str | None:
+    """The URL a ``Signature-Agent`` field gives for one member, or ``None``.
+
+    ``key=None`` reads the legacy bare sf-string form (the whole field is one
+    String). Otherwise the field is parsed as the -01 sf-dictionary and member
+    ``key`` is returned — only if it is a String Item without parameters
+    (draft-ietf-webbotauth-httpsig-protocol-01 §5.2.1: a verifier MUST ignore a
+    member that carries parameters; Tokens and other types are not URLs)."""
+    value = value.strip()
+    try:
+        if key is None:
+            if not value.startswith('"'):
+                return None
+            item = SFItem()
+            item.parse(value.encode())
+            node_value, params = item.value, item.params
+        else:
+            if value.startswith('"'):
+                return None
+            node = SFDictionary()
+            node.parse(value.encode())
+            if key not in node:
+                return None
+            member = node[key]
+            node_value, params = getattr(member, "value", None), member.params
+    except Exception:  # noqa: BLE001 — malformed header = no member
+        return None
+    # `type(...) is str`: a String Item; Token and DisplayString are str subclasses.
+    if type(node_value) is not str or len(params):
+        return None
+    return node_value
 
 
 def build_person_token_requirement() -> str:

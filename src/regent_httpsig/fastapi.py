@@ -112,9 +112,14 @@ async def _run_verifier(
         return cached if isinstance(cached, VerifiedSignature | VerificationError) else None
     outcome: VerifiedSignature | VerificationError | None = None
     if "signature" in request.headers:
-        # The -11 body rule (content-digest covered and matching) applies to the
-        # Signature-Key path; Web Bot Auth has no such rule and needs no body.
-        body = await request.body() if "signature-key" in request.headers else None
+        # The body is read only when a rule needs it: the -11 body rule on the
+        # Signature-Key path; on the Web Bot Auth path a Content-Digest to check,
+        # or a configuration that requires one (-01 itself requires no body
+        # coverage, so a plain Web Bot Auth request is never buffered here).
+        needs_body = ("signature-key" in request.headers
+                      or "content-digest" in request.headers
+                      or "content-digest" in verifier.config.wba_required_components)
+        body = await request.body() if needs_body else None
         outcome = await verifier.verify_detailed(
             request.method, _public_url(request), dict(request.headers), body,
         )
