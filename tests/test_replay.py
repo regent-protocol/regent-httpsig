@@ -60,11 +60,11 @@ def _error(result: Any) -> VerificationError:
 class Recording(InMemoryReplayGuard):
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
-        self.calls: list[tuple[str, int]] = []
+        self.calls: list[tuple[str, int, str]] = []
 
-    async def first_use(self, key: str, until: int) -> bool:
-        self.calls.append((key, until))
-        return await super().first_use(key, until)
+    async def first_use(self, key: str, *, until: int, partition: str) -> bool:
+        self.calls.append((key, until, partition))
+        return await super().first_use(key, until=until, partition=partition)
 
 
 # ── the in-memory guard ──────────────────────────────────────────────────────
@@ -73,23 +73,38 @@ class Recording(InMemoryReplayGuard):
 async def test_guard_first_use_then_replay_then_expiry() -> None:
     now = [1000]
     guard = InMemoryReplayGuard(clock=lambda: now[0])
-    assert await guard.first_use("a", until=1060) is True
-    assert await guard.first_use("a", until=1060) is False
-    assert await guard.first_use("b", until=1060) is True
+    assert await guard.first_use("a", until=1060, partition="p") is True
+    assert await guard.first_use("a", until=1060, partition="p") is False
+    assert await guard.first_use("b", until=1060, partition="p") is True
     now[0] = 1060  # the signature itself is refused from here on; the entry may go
-    assert await guard.first_use("a", until=1120) is True
+    assert await guard.first_use("a", until=1120, partition="p") is True
 
 
 async def test_guard_is_bounded_and_fails_closed() -> None:
     now = [1000]
-    guard = InMemoryReplayGuard(max_entries=2, clock=lambda: now[0])
-    assert await guard.first_use("a", until=1010)
-    assert await guard.first_use("b", until=1100)
-    with pytest.raises(ReplayGuardFull):
-        await guard.first_use("c", until=1100)  # full of live entries: refuse, never evict
+    guard = InMemoryReplayGuard(max_entries=2, max_share=1, clock=lambda: now[0])
+    assert await guard.first_use("a", until=1010, partition="p")
+    assert await guard.first_use("b", until=1100, partition="q")
+    with pytest.raises(ReplayGuardFull) as full:
+        await guard.first_use("c", until=1100, partition="r")  # refuse, never evict
+    assert full.value.partition is None  # the whole guard
     now[0] = 1010  # "a" has expired and makes room
-    assert await guard.first_use("c", until=1100)
+    assert await guard.first_use("c", until=1100, partition="r")
     assert len(guard) == 2
+
+
+async def test_guard_caps_one_partition_and_only_that_one() -> None:
+    now = [1000]
+    guard = InMemoryReplayGuard(max_entries=10, max_share=0.2, clock=lambda: now[0])
+    assert await guard.first_use("a1", until=1100, partition="https://a.example")
+    assert await guard.first_use("a2", until=1200, partition="https://a.example")
+    with pytest.raises(ReplayGuardFull) as full:
+        await guard.first_use("a3", until=1200, partition="https://a.example")
+    assert full.value.partition == "https://a.example"
+    assert await guard.first_use("b1", until=1200, partition="https://b.example")
+    assert await guard.first_use("a2", until=1200, partition="https://a.example") is False
+    now[0] = 1100  # a1 expires: the partition has room again
+    assert await guard.first_use("a3", until=1200, partition="https://a.example")
 
 
 # ── Web Bot Auth: issue #2's replay fixture (CC0) ────────────────────────────
@@ -125,7 +140,8 @@ async def test_issue2_replay_is_refused_with_a_guard(monkeypatch) -> None:
                       VerifiedSignature)
     err = _error(await verifier.verify_detailed("GET", FIXTURE_URL, FIXTURE))
     assert err.code == "invalid_signature" and "already used" in err.detail
-    assert [until for _, until in guard.calls] == [1790900060] * 2  # kept until `expires`
+    assert [c[1] for c in guard.calls] == [1790900060] * 2  # kept until `expires`
+    assert guard.calls[0][2] == "https://agent.example"  # the partition: the directory origin
     # Relabelling the member does not make it new: the label is not signed.
     relabelled = {k: v.replace("sig1=", "other=", 1) if k != "Signature-Agent" else v
                   for k, v in FIXTURE.items()}
@@ -160,7 +176,7 @@ async def test_a_refused_request_does_not_use_up_the_signature(monkeypatch) -> N
 
 async def test_a_broken_guard_fails_closed(monkeypatch) -> None:
     class Down:
-        async def first_use(self, key: str, until: int) -> bool:
+        async def first_use(self, key: str, *, until: int, partition: str) -> bool:
             raise ConnectionError("store unreachable")
 
     signer = EgressSigner(seed=generate_seed(), signature_agent="https://bot.example")
@@ -208,6 +224,7 @@ async def test_aauth_replay_is_refused_with_the_closest_existing_code(monkeypatc
     assert err.code == "invalid_signature" and "already used" in err.detail
     assert err.headers() == {"Signature-Error": "error=invalid_signature"}
     assert guard.calls[0][1] == now + 60 + 1  # the end of the 60-second `created` window
+    assert guard.calls[0][2] == ISS  # the partition: the issuer
 
 
 async def test_aauth_ecdsa_signature_rewritten_is_still_a_replay(monkeypatch) -> None:
@@ -234,6 +251,140 @@ async def test_aauth_ecdsa_signature_rewritten_is_still_a_replay(monkeypatch) ->
     verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard())
     assert isinstance(await verifier.verify_detailed("POST", URL, headers), VerifiedSignature)
     assert "already used" in _error(await verifier.verify_detailed("POST", URL, rewritten)).detail
+
+
+# ── flooding: one signer must not be able to make the guard refuse another ────
+# Review finding: with its own key and https origin an attacker signed many
+# requests (fresh nonce each, `expires` a week ahead), each remembered for
+# 25 hours; once the guard was full every other agent was refused for a day.
+
+
+ATTACKER = "https://attacker.example"
+ATTACKER_DIR = ATTACKER + "/.well-known/http-message-signatures-directory"
+BOT = "https://bot.example"
+BOT_DIR = BOT + "/.well-known/http-message-signatures-directory"
+
+
+async def test_one_origin_cannot_lock_out_another(monkeypatch) -> None:
+    from test_web_bot_auth import Bot, wba_sign
+
+    attacker, victim = Bot(), Bot()
+    verifier = _verifier({ATTACKER_DIR: attacker.directory(), BOT_DIR: victim.directory()},
+                         monkeypatch, replay_guard=InMemoryReplayGuard(max_entries=50))
+    now = int(time.time())
+    outcomes = []
+    for i in range(50):
+        h = wba_sign(attacker, "GET", URL, agent=f'"{ATTACKER}"', created=now,
+                     expires=now + 7 * 86400, nonce=f"n{i}")
+        outcomes.append(await verifier.verify_detailed("GET", URL, h))
+    refused = [o for o in outcomes if isinstance(o, VerificationError)]
+    assert refused and all("replay guard" in o.detail for o in refused)
+    legit = wba_sign(victim, "GET", URL, created=now, expires=now + 60)
+    assert isinstance(await verifier.verify_detailed("GET", URL, legit), VerifiedSignature)
+
+
+async def test_many_keys_and_urls_under_one_origin_share_one_cap(monkeypatch) -> None:
+    """Minting keyids (several keys in the directory, or one JWK Set URL per
+    key, -01 §5.5) does not escape the cap: the partition is the origin."""
+    from test_web_bot_auth import Bot, wba_sign
+
+    bots = [Bot() for _ in range(10)]
+    docs: dict[str, dict[str, Any]] = {
+        ATTACKER_DIR: {"keys": [{**b.jwk, "kid": b.keyid} for b in bots[:5]]}}
+    for i, b in enumerate(bots[5:]):
+        docs[f"{ATTACKER}/k{i}/jwks.json"] = b.directory()
+    guard = InMemoryReplayGuard(max_entries=50)  # one origin may hold 5
+    verifier = _verifier(docs, monkeypatch, replay_guard=guard)
+    now = int(time.time())
+    accepted = 0
+    for i, b in enumerate(bots):
+        agent = f'"{ATTACKER}"' if i < 5 else f'"{ATTACKER}/k{i - 5}/jwks.json"'
+        for n in range(3):
+            h = wba_sign(b, "GET", URL, agent=agent, created=now, expires=now + 60,
+                         nonce=f"{i}-{n}")
+            accepted += isinstance(await verifier.verify_detailed("GET", URL, h),
+                                   VerifiedSignature)
+    assert accepted == 5
+
+
+async def test_admission_window_bounds_what_the_guard_must_remember(monkeypatch) -> None:
+    """With a guard, a signature is admitted only replay_window_seconds (300 by
+    default) after `created`, and remembered until min(expires, created + 301)."""
+    from test_web_bot_auth import Bot, wba_sign
+
+    bot = Bot()
+    now = int(time.time())
+    monkeypatch.setattr(verify_mod, "_now", lambda: now)
+    week = now + 7 * 86400
+    old = wba_sign(bot, "GET", URL, agent=f'"{BOT}"', created=now - 301, expires=week)
+    fresh = wba_sign(bot, "GET", URL, agent=f'"{BOT}"', created=now - 299, expires=week)
+    guard = Recording()
+    guarded = _verifier({BOT_DIR: bot.directory()}, monkeypatch, replay_guard=guard)
+    err = _error(await guarded.verify_detailed("GET", URL, old))
+    assert "replay window" in err.detail
+    assert isinstance(await guarded.verify_detailed("GET", URL, fresh), VerifiedSignature)
+    assert guard.calls[-1][1] == now - 299 + 301
+    # Without a guard the age rule is unchanged (max_age_hours).
+    plain = _verifier({BOT_DIR: bot.directory()}, monkeypatch)
+    assert isinstance(await plain.verify_detailed("GET", URL, old), VerifiedSignature)
+
+
+async def test_aauth_agents_of_one_issuer_share_one_cap(monkeypatch) -> None:
+    """On the AAuth path the partition is the issuer: an issuer that mints many
+    agents (keys) is capped; another issuer's agent is still admitted."""
+    def issuer_docs(iss: str) -> tuple[Ed25519PrivateKey, dict[str, dict[str, Any]]]:
+        priv = Ed25519PrivateKey.generate()
+        jwk = {"kty": "OKP", "crv": "Ed25519", "kid": "iss-1", "alg": "Ed25519",
+               "x": b64url(priv.public_key().public_bytes_raw())}
+        return priv, {f"{iss}/.well-known/aauth-agent.json": {"issuer": iss,
+                                                               "jwks_uri": f"{iss}/jwks"},
+                      f"{iss}/jwks": {"keys": [jwk]}}
+
+    def token(priv: Ed25519PrivateKey, iss: str, agent: EgressSigner) -> str:
+        _register_fully_specified_algs()
+        now = int(time.time())
+        return pyjwt.encode({"iss": iss, "sub": agent.keyid, "iat": now, "exp": now + 600,
+                             "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                            priv, algorithm="Ed25519",
+                            headers={"typ": "aa-agent+jwt", "kid": "iss-1"})
+
+    evil_priv, evil_docs = issuer_docs(ATTACKER)
+    good_priv, good_docs = issuer_docs(ISS)
+    verifier = _verifier({**evil_docs, **good_docs}, monkeypatch,
+                         replay_guard=InMemoryReplayGuard(max_entries=20))  # 2 per issuer
+    accepted = 0
+    for _ in range(20):
+        agent = EgressSigner(seed=generate_seed(), signature_agent=ATTACKER)
+        h = agent.sign_aauth("POST", URL, {"Host": "api.example"},
+                             token=token(evil_priv, ATTACKER, agent))
+        accepted += isinstance(await verifier.verify_detailed("POST", URL, h), VerifiedSignature)
+    assert accepted == 2
+    agent = EgressSigner(seed=generate_seed(), signature_agent=ISS)
+    h = agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token(good_priv, ISS, agent))
+    assert isinstance(await verifier.verify_detailed("POST", URL, h), VerifiedSignature)
+
+
+async def test_what_remains_many_origins_can_fill_the_whole_guard(monkeypatch) -> None:
+    """Not prevented, only made expensive: as many origins as the share allows
+    (10 at the default), each at its cap within one replay window, fill the
+    guard, and then it refuses everybody new until entries expire (≤ 301 s)."""
+    from test_web_bot_auth import Bot, wba_sign
+
+    origins = [f"https://a{i}.attacker.example" for i in range(10)]
+    bots = [Bot() for _ in origins]
+    victim = Bot()
+    docs = {f"{o}/.well-known/http-message-signatures-directory": b.directory()
+            for o, b in zip(origins, bots, strict=True)}
+    docs[BOT_DIR] = victim.directory()
+    verifier = _verifier(docs, monkeypatch, replay_guard=InMemoryReplayGuard(max_entries=50))
+    now = int(time.time())
+    for o, b in zip(origins, bots, strict=True):
+        for n in range(5):
+            h = wba_sign(b, "GET", URL, agent=f'"{o}"', created=now, expires=now + 60,
+                         nonce=str(n))
+            assert isinstance(await verifier.verify_detailed("GET", URL, h), VerifiedSignature)
+    legit = wba_sign(victim, "GET", URL, created=now, expires=now + 60)
+    assert "replay guard" in _error(await verifier.verify_detailed("GET", URL, legit)).detail
 
 
 async def test_server_signature_replay_is_refused(monkeypatch) -> None:

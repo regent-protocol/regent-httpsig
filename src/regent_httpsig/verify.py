@@ -60,7 +60,7 @@ from http_message_signatures import HTTPMessageVerifier  # type: ignore[attr-def
 from regent_httpsig.config import HttpsigConfig
 from regent_httpsig.jwk import check_jwk_members, jwk_thumbprint, load_ed25519_jwk
 from regent_httpsig.netguard import NotPublicURL, assert_public_url
-from regent_httpsig.replay import ReplayGuard
+from regent_httpsig.replay import ReplayGuard, ReplayGuardFull
 from regent_httpsig.sfv import (
     ED25519,
     DictKeyComponentResolver,
@@ -263,6 +263,15 @@ class _KeyidOptionalVerifier(HTTPMessageVerifier):
             label=label, sig_input=sig_input, signature=signature,
             message=message, max_age=max_age,
         )
+
+
+def _origin(url: str) -> str:
+    """``scheme://host[:port]``, normalized — the replay guard's partition."""
+    located = _split_agent_url(url)
+    if located is None:
+        return url
+    parts = urlsplit(located[2])
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def _keys_from_jwks(doc: dict[str, Any]) -> dict[str, Ed25519PublicKey]:
@@ -559,7 +568,8 @@ class HttpsigVerifier:
         keyid, key = selected  # from here on keyid is the thumbprint of the key
         base = await self._verify_pop(method, url, headers, label, key, ED25519,
                                       "Web Bot Auth signature failed", tag=WBA_TAG)
-        await self._check_replay(WBA_TAG, keyid, base, self._valid_until(params, wba=True))
+        await self._check_replay(WBA_TAG, keyid, base, self._valid_until(params, wba=True),
+                                 agent)
         trusted = any((_split_agent_url(t) or ("", "", t))[2] == agent
                       for t in self.config.trusted_agents)
         return VerifiedSignature(scheme=WBA_TAG, agent=agent, keyid=keyid,
@@ -664,6 +674,11 @@ class HttpsigVerifier:
                               "signature created outside the validity window")
         if expires is not None and expires <= now:
             raise _refuse("invalid_signature", "signature has expired")
+        if self._replay_guard is not None and created < now - int(cfg.replay_window_seconds):
+            # With a guard, admission is bounded too (-01 Appendix C.6): the guard
+            # never has to remember anyone's signature longer than the window.
+            raise _refuse("invalid_signature", f"signature created more than "
+                          f"{cfg.replay_window_seconds} s ago (replay window)")
         if body and "content-digest" in covered:
             digest = _header(headers, "content-digest")
             expected = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
@@ -721,32 +736,45 @@ class HttpsigVerifier:
         how long the replay guard must remember it."""
         created = int(params["created"])
         cfg = self.config
+        bounds = [created + int(cfg.replay_window_seconds) + 1]  # the admission window
         if wba:
-            bounds = [created + int(cfg.max_age_hours) * 3600 + 1]
+            bounds.append(created + int(cfg.max_age_hours) * 3600 + 1)
             if params.get("expires") is None and cfg.wba_max_validity_seconds is not None:
                 bounds.append(created + int(cfg.wba_max_validity_seconds) + 1)
         else:
-            bounds = [created + int(cfg.signature_window_seconds) + 1]
+            bounds.append(created + int(cfg.signature_window_seconds) + 1)
         if isinstance(params.get("expires"), int):
             bounds.append(int(params["expires"]))
         return min(bounds)
 
-    async def _check_replay(self, scheme: str, keyid: str, base: str, until: int) -> None:
+    async def _check_replay(self, scheme: str, keyid: str, base: str, until: int,
+                            vouched_by: str) -> None:
         """Ask the replay guard, last: only a fully verified signature is recorded.
 
         The key is the scheme, the keyid and the signature base — not the
         Signature bytes (an ECDSA signature (r, s) has a twin (r, n-s) that
-        verifies too) and not the label (not signed). A replay is answered
-        ``invalid_signature``: no Signature-Error code names replay, and -11
-        §11.3.4 already uses ``invalid_signature`` for a signature that verifies
-        but is no longer acceptable (created outside the window) — the agent's
-        remedy, signing the request again, is the same. A guard that fails is
-        a refusal too: an unchecked signature is not accepted."""
+        verifies too) and not the label (not signed). The partition is the
+        origin of ``vouched_by`` (the directory URL, the issuer, the server):
+        however many keys or JWK Set URLs one party mints under its origin,
+        they share one partition and one cap.
+
+        A replay is answered ``invalid_signature``: no Signature-Error code
+        names replay, and -11 §11.3.4 already uses ``invalid_signature`` for a
+        signature that verifies but is no longer acceptable (created outside the
+        window) — the agent's remedy, signing the request again, is the same. A
+        guard that fails or is full is a refusal too: an unchecked signature is
+        not accepted."""
         if self._replay_guard is None:
             return
         digest = hashlib.sha256(f"{scheme}\n{keyid}\n{base}".encode()).hexdigest()
         try:
-            fresh = await self._replay_guard.first_use(digest, until)
+            fresh = await self._replay_guard.first_use(digest, until=until,
+                                                       partition=_origin(vouched_by))
+        except ReplayGuardFull as exc:
+            scope = "for this origin" if exc.partition is not None else "for every origin"
+            raise _refuse("invalid_signature",
+                          f"replay guard full {scope} (signatures still valid); refused "
+                          "rather than accepted unchecked") from exc
         except Exception as exc:  # noqa: BLE001
             raise _refuse("invalid_signature",
                           f"replay guard unavailable ({type(exc).__name__}); refused rather "
@@ -892,7 +920,7 @@ class HttpsigVerifier:
                                       "proof of possession failed")
         keyid = jwk_thumbprint(cnf_jwk)
         await self._check_replay("aauth", keyid, base, self._valid_until(
-            self._signature_params(headers, label), wba=False))
+            self._signature_params(headers, label), wba=False), iss)
 
         return VerifiedSignature(
             scheme=scheme,
@@ -937,7 +965,7 @@ class HttpsigVerifier:
         # label the server chose and may copy from anyone (claims["kid"]).
         keyid = jwk_thumbprint(jwk)
         await self._check_replay("aauth-server", keyid, base, self._valid_until(
-            self._signature_params(headers, label), wba=False))
+            self._signature_params(headers, label), wba=False), server_id)
         return VerifiedSignature(
             scheme="aauth-server",
             agent=server_id,

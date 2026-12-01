@@ -66,13 +66,19 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   `wba_max_validity_seconds` (default `None`), `allow_unpinned_servers`
   (default `False`); `config.WBA_REQUIRED_COMPONENTS`. The README says
   which stricter values a relying party that moves money should set.
-- Replay guard: `ReplayGuard` (one async call, `first_use(key, until)`),
-  `InMemoryReplayGuard` (bounded, per process, fails closed when full),
-  `ReplayGuardFull`, `HttpsigVerifier(replay_guard=…)`. Applied on the Web
-  Bot Auth path, the AAuth jwt path and the server scheme; keyed on the
-  scheme, the keyid and the signature base (not the `Signature` bytes: an
-  ECDSA signature has a twin that verifies too). A replay is
-  `invalid_signature`. Without a guard nothing changes.
+- Replay guard: `ReplayGuard` (one async call,
+  `first_use(key, *, until, partition) -> bool`), `InMemoryReplayGuard`
+  (bounded, per process, one partition holds at most `max_share` of it,
+  fails closed when full, never evicts a live entry), `ReplayGuardFull`
+  (`.partition`), `HttpsigVerifier(replay_guard=…)`. Applied on the Web Bot
+  Auth path, the AAuth jwt path and the server scheme; keyed on the scheme,
+  the keyid and the signature base (not the `Signature` bytes: an ECDSA
+  signature has a twin that verifies too); partitioned by the origin that
+  vouches for the key (directory origin, issuer, server). With a guard, a
+  signature is admitted only `HttpsigConfig.replay_window_seconds` (300)
+  after `created` and remembered until `min(expires, created + 301)`. A
+  replay or a full guard is `invalid_signature`. Without a guard nothing
+  changes.
 - A Web Bot Auth `keyid` selects a directory key by thumbprint, then by
   `kid` (Google-Agent's directory labels its keys with short kids); the
   reported `keyid` is always the thumbprint.

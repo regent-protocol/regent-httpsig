@@ -58,6 +58,12 @@ class HttpsigConfig:
     signature_window_seconds: int = 60
     # AAuth -11 §11.3.3.1: covered components every agent signature must include.
     required_components: tuple[str, ...] = AAUTH_REQUIRED_COMPONENTS
+    # Only with a replay guard (HttpsigVerifier(replay_guard=...)): a signature is
+    # admitted at most this many seconds after its `created`, on both paths, and
+    # the guard remembers it until min(expires, created + window + 1). This
+    # bounds how long anyone's signatures occupy the guard (-01 Appendix C.6:
+    # bound retention and admission). Without a guard it has no effect.
+    replay_window_seconds: int = 300
     # Key-directory cache TTL (seconds); failures are cached for negative_cache_ttl.
     cache_ttl: float = 600.0
     negative_cache_ttl: float = 120.0

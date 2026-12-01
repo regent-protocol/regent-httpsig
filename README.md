@@ -385,18 +385,45 @@ verifier = HttpsigVerifier(config, replay_guard=InMemoryReplayGuard(max_entries=
 
 With a guard, the second presentation is refused with `invalid_signature` ("already used") on
 both paths. Verify each request once: a second `verify()` of the same request is a replay too
-(the FastAPI dependencies and `BudgetMiddleware` share one result per request). "The same" means the same key and the same signature base (every covered value plus
-`created`, `expires` and any `nonce`), not the same `Signature` bytes — an ECDSA signature has a
-twin that verifies too — and not the label, which intermediaries may change. AAuth has no
-Signature-Error code for replay; `invalid_signature` is the code -11 already gives a signature
-that verifies but is no longer acceptable, and the agent's remedy is the same: sign again.
+(the FastAPI dependencies and `BudgetMiddleware` share one result per request). "The same"
+means the same key and the same signature base (every covered value plus `created`, `expires`
+and any `nonce`), not the same `Signature` bytes — an ECDSA signature has a twin that verifies
+too — and not the label, which intermediaries may change. AAuth has no Signature-Error code
+for replay; `invalid_signature` is the code -11 already gives a signature that verifies but is
+no longer acceptable, and the agent's remedy is the same: sign again.
 
-`InMemoryReplayGuard` is **per process** and bounded: with several workers or hosts each one
-accepts a signature once. It never evicts a live entry; when full it refuses (fail closed), so
-size it for your peak verified-request rate times the longest validity you accept. For more
-than one process, implement the one-method `ReplayGuard` protocol (`async first_use(key,
-until) -> bool`) over a shared store, e.g. Redis `SET key 1 NX EXAT until`. A guard that raises
-makes the verifier refuse rather than accept an unchecked signature.
+The guard keeps state for signers nobody has vetted, so both what it remembers and what it
+admits are bounded (-01 Appendix C.6):
+
+- **Window.** With a guard, a signature is admitted only `replay_window_seconds` (default 300)
+  after its `created`, and remembered until `min(expires, created + window + 1)` — never 25
+  hours.
+- **Partition.** Each signature is filed under the origin that vouches for its key: the Web
+  Bot Auth directory's origin, the AAuth issuer, or the AAuth server. Minting keys, keyids or
+  JWK Set URLs under one origin stays in one partition, and `InMemoryReplayGuard` lets one
+  partition hold at most `max_share` (default 10%) of `max_entries`. A partition over its share
+  is refused; other origins are not.
+- **What remains.** Ten origins (at the default share), each at its cap within one window, can
+  still fill the guard, which then refuses everybody new until entries expire (at most 301 s
+  later). That takes `max_entries` verified signatures per window from ten or more origins — a
+  volumetric attack to stop with rate limiting in front of the service. AAuth agents share
+  their issuer's partition, so an open issuer's agents can crowd each other out.
+
+`InMemoryReplayGuard` is **per process** and never evicts a live entry: when a partition or the
+whole guard is full it refuses (fail closed). Size it so that `max_entries * max_share` covers
+your busiest legitimate origin's verified requests per window. For more than one process,
+implement the `ReplayGuard` protocol over a shared store:
+
+```python
+class ReplayGuard(Protocol):
+    async def first_use(self, key: str, *, until: int, partition: str) -> bool: ...
+    # True: first use, now remembered until `until`; False: seen before.
+    # Raise ReplayGuardFull(partition=...) when it cannot remember; any other
+    # exception means "unknown". Both make the verifier refuse.
+```
+
+for example Redis `SET key 1 NX EXAT until` plus a per-partition counter that expires with the
+window.
 
 ## Honest limitations
 
