@@ -444,6 +444,69 @@ async def test_directory_must_answer_200(monkeypatch) -> None:
     await client.aclose()
 
 
+BASE = ('"@method"', '"@authority"', '"@path"', '"signature-agent"')
+
+
+@pytest.mark.parametrize("framing", [{"Content-Length": "15"},
+                                     {"Transfer-Encoding": "chunked"}])
+async def test_a_body_is_seen_without_being_passed(monkeypatch, framing: dict[str, str]) -> None:
+    """Review finding: with content-digest required, a request whose body was not
+    passed and that sent no Content-Digest counted as bodiless, so nothing was
+    required. Content-Length > 0 or Transfer-Encoding now says there is a body."""
+    bot = Bot()
+    verifier = _verifier({DIRECTORY: bot.directory()}, monkeypatch, money())
+    headers = wba_sign(bot, "POST", URL, covered=BASE, headers=framing)
+    err = _error(await verifier.verify_detailed("POST", URL, headers))
+    assert err.code == "invalid_input" and "content-digest" in err.detail
+
+
+async def test_a_required_digest_that_cannot_be_checked_is_refused(monkeypatch) -> None:
+    bot = Bot()
+    verifier = _verifier({DIRECTORY: bot.directory()}, monkeypatch, money())
+    body = b'{"item":"mine"}'
+    digest = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
+    headers = wba_sign(bot, "POST", URL, covered=(*BASE, '"content-digest"'),
+                       headers={"Content-Digest": digest, "Content-Length": str(len(body))})
+    _ok(await verifier.verify_detailed("POST", URL, headers, body))
+    err = _error(await verifier.verify_detailed("POST", URL, headers))  # body not passed
+    assert err.code == "invalid_signature" and "not passed" in err.detail
+
+
+async def test_content_length_zero_is_no_body(monkeypatch) -> None:
+    bot = Bot()
+    verifier = _verifier({DIRECTORY: bot.directory()}, monkeypatch, money())
+    headers = wba_sign(bot, "POST", URL, covered=BASE, headers={"Content-Length": "0"})
+    _ok(await verifier.verify_detailed("POST", URL, headers))
+
+
+async def test_aauth_body_not_passed_is_refused(monkeypatch) -> None:
+    """Same rule on the AAuth path: -11 requires the digest to be covered when
+    there is a body, and a digest nobody checks binds nothing."""
+    import jwt as pyjwt
+
+    from regent_httpsig import EgressSigner, generate_seed
+    from regent_httpsig.verify import _register_fully_specified_algs
+
+    _register_fully_specified_algs()
+    iss = "https://issuer.example"
+    ipriv = Ed25519PrivateKey.generate()
+    ijwk = {"kty": "OKP", "crv": "Ed25519", "kid": "k", "alg": "Ed25519",
+            "x": b64url(ipriv.public_key().public_bytes_raw())}
+    docs = {f"{iss}/.well-known/aauth-agent.json": {"issuer": iss, "jwks_uri": f"{iss}/j"},
+            f"{iss}/j": {"keys": [ijwk]}}
+    agent = EgressSigner(seed=generate_seed(), signature_agent=iss)
+    now = int(time.time())
+    token = pyjwt.encode({"iss": iss, "sub": "a", "iat": now, "exp": now + 600,
+                          "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                         ipriv, algorithm="Ed25519", headers={"typ": "aa-agent+jwt", "kid": "k"})
+    body = b'{"sku":"x"}'
+    headers = agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token, body=body)
+    verifier = _verifier(docs, monkeypatch)
+    _ok(await verifier.verify_detailed("POST", URL, headers, body))
+    err = _error(await verifier.verify_detailed("POST", URL, headers))
+    assert err.code == "invalid_signature" and "not passed" in err.detail
+
+
 def test_fastapi_layer_hands_the_body_over(monkeypatch) -> None:
     """With content-digest required, RequiredSignatureDep reads the body and the
     digest is checked: the same headers with another body are refused."""

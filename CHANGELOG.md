@@ -44,6 +44,14 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - **Only the first `web-bot-auth` signature** of a request is verified, on
   its own (0.7 verified every tagged signature against the first member's
   directory and failed if any did not verify).
+- **A body the verifier cannot see is no longer ignored.** A request counts
+  as having a body when one is passed, or when its framing says so
+  (`Content-Length` above zero, `Transfer-Encoding`, `Content-Digest`). When
+  such a request must cover `content-digest` (always on the AAuth path; on
+  the Web Bot Auth path when configured) and the body was not passed to
+  `verify()`, it is refused (`invalid_signature`): 0.7 accepted it with the
+  digest unchecked, or required nothing at all when no `Content-Digest` was
+  sent.
 - **Web Bot Auth refusals carry specific codes** in `verify_detailed()`
   (`invalid_input`, `clock_skew`, `invalid_signature` with a detail)
   instead of one generic `invalid_signature`.

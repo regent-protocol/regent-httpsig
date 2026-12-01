@@ -653,7 +653,7 @@ class HttpsigVerifier:
             raise _refuse("invalid_signature", f"Signature-Input has no member {label!r}")
         covered, params = inputs[label]
         cfg = self.config
-        has_body = bool(body) or bool(_header(headers, "content-digest"))
+        has_body = _has_body(headers, body)
         if wba:
             required = [c for c in self._wba_required() if c not in _BODY_COMPONENTS or has_body]
         else:
@@ -686,7 +686,12 @@ class HttpsigVerifier:
             # never has to remember anyone's signature longer than the window.
             raise _refuse("invalid_signature", f"signature created more than "
                           f"{cfg.replay_window_seconds} s ago (replay window)")
-        if body and "content-digest" in covered:
+        if "content-digest" in required and body is None:
+            # Required and covered, but nothing to check it against: a digest
+            # nobody compares with the body binds nothing.
+            raise _refuse("invalid_signature", "the request has a body that was not passed "
+                          "to the verifier, so its Content-Digest cannot be checked")
+        if body is not None and "content-digest" in covered:
             digest = _header(headers, "content-digest")
             expected = "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode() + ":"
             if digest.replace(" ", "") != expected:
@@ -1018,6 +1023,23 @@ def _normalize_headers(headers: Mapping[str, str]) -> dict[str, str]:
             raise _refuse("invalid_signature",
                           f"header {clash[0]} arrives under two spellings")
     return out
+
+
+def _has_body(headers: Mapping[str, str], body: bytes | None) -> bool:
+    """Whether the request carries a body — from the body passed, or, when the
+    caller did not pass it, from the framing: ``Content-Length`` above zero (or
+    unreadable), ``Transfer-Encoding``, or a ``Content-Digest``."""
+    if body:
+        return True
+    if _header(headers, "transfer-encoding") or _header(headers, "content-digest"):
+        return True
+    length = _header(headers, "content-length").strip()
+    if not length:
+        return False
+    try:
+        return int(length) > 0
+    except ValueError:
+        return True
 
 
 def _header(headers: Mapping[str, str], name: str) -> str:

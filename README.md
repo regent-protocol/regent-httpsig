@@ -381,6 +381,10 @@ HttpsigConfig(
 
 and pass the request body to `verify()` (the FastAPI layer does), plus a replay guard. Signers
 that cover less are then refused with `invalid_input` and the list of components you require.
+A request counts as having a body when you pass one, or when it says so itself
+(`Content-Length` above zero, `Transfer-Encoding`, `Content-Digest`); if it must cover
+`content-digest` and you did not pass the body, it is refused, because a digest nobody checks
+binds nothing.
 
 ### Replay
 
@@ -445,9 +449,10 @@ window.
   (its vectors include RSA-PSS), and such signatures are refused here. AAuth
   possession keys may be Ed25519 or P-256 (ES256); RS256 is accepted for issuer keys.
 - On the AAuth path a request with a body **must** cover `content-digest` and
-  `content-type` (-11 §11.3.3.1) and the digest is checked against the body you pass;
-  the FastAPI layer reads the body for you. On the Web Bot Auth path -01 requires no body
-  coverage; list `content-digest` in `wba_required_components` to require it.
+  `content-type` (-11 §11.3.3.1) and the digest is checked against the body you pass —
+  so pass it: such a request is refused without it. The FastAPI layer reads the body for you.
+  On the Web Bot Auth path -01 requires no body coverage; list `content-digest` in
+  `wba_required_components` to require it.
 - Web Bot Auth, not done: only the first `web-bot-auth` signature of a request is verified
   (-01 lets a request carry several); directory response signatures (-01 Appendix B) are not
   checked; known test keys are not refused (-01 §6.8, a SHOULD); directories are cached for a
