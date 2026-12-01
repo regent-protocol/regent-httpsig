@@ -1,16 +1,45 @@
 # regent-httpsig
 
-**Verify and sign AI agent HTTP traffic in Python — the way OpenAI signs and Cloudflare verifies.**
+**Verify and sign AI agent HTTP traffic in Python.**
 RFC 9421 · Web Bot Auth · AAuth
 
-OpenAI's agents cryptographically sign every HTTP request they make. Cloudflare, AWS WAF and
-Google verify those signatures. This library brings both sides of that handshake to Python:
-**verify** signed agents hitting your API, and **sign** your own agent's traffic so bot walls
-recognize it.
+Some AI agents already sign their HTTP requests with Web Bot Auth: OpenAI says ChatGPT Work's
+Cloud browser signs its outbound requests ([OpenAI][src-openai]), and Google signs a subset of
+Google-Agent requests, as an experiment ([Google][src-google-agent]). On the receiving side,
+Cloudflare validates these signatures for signed agents and verified bots
+([Cloudflare][src-cloudflare]), AWS WAF Bot Control verifies them for CloudFront distributions
+([AWS][src-aws]), and Google Cloud Fraud Defense (reCAPTCHA) can verify them
+([Google Cloud][src-google-cloud]). This library brings both sides to Python: **verify** signed
+agents calling your API, and **sign** your own agent's traffic. (Sources checked on
+1 December 2026.)
+
+[src-openai]: https://help.openai.com/en/articles/11845367-chatgpt-agent-allowlisting
+[src-google-agent]: https://developers.google.com/crawling/docs/crawlers-fetchers/web-bot-auth
+[src-cloudflare]: https://blog.cloudflare.com/signed-agents/
+[src-aws]: https://aws.amazon.com/about-aws/whats-new/2025/11/aws-waf-web-bot-auth-support/
+[src-google-cloud]: https://docs.cloud.google.com/recaptcha/docs/sign-requests-web-bot-auth
 
 ```bash
 pip install regent-httpsig
 ```
+
+## What a valid signature proves, and what it does not
+
+A `VerifiedSignature` means: someone holding the private key signed **the covered parts** of
+this request, and that key is bound to the named identity — for Web Bot Auth, the key was
+published at the `Signature-Agent` URL when it was fetched over TLS; for AAuth, the named
+issuer's token binds it (`cnf.jwk`), or the pinned server publishes it.
+
+It does **not** prove:
+
+- **trust** — that the agent or its operator is honest or the one you think; `sig.trusted`
+  only reflects your own allow-list;
+- **authorization** — that the agent may do what it asks;
+- **consent** — that a human or an account owner approved this request;
+- **freshness** — that the request is new: a valid signature can be replayed until it expires
+  unless you add a [replay guard](#replay) or make the action idempotent;
+- anything about **parts that were not covered**: by default a Web Bot Auth signature only has
+  to cover the host, so it says nothing about the method, path or body.
 
 ## Verify: know which AI agent is calling — in 5 lines
 
@@ -44,6 +73,15 @@ out = await verifier.verify_detailed(method, url, headers, body)
 # VerifiedSignature | VerificationError(code="expired_jwt", …) | None
 ```
 
+For a request from ChatGPT's Cloud browser, `sig` prints as (keyid: the thumbprint of the key
+chatgpt.com published on 1 December 2026):
+
+```text
+VerifiedSignature(scheme='web-bot-auth', agent='https://chatgpt.com',
+                  keyid='ArwjqcCqtA5oxEWkzXGC-To_0A9whHmajCHtfe8I9aY', trusted=False,
+                  sub=None, label=…, claims={})
+```
+
 Verification is **enrichment by default**: no `Signature` header costs nothing, a bad
 signature yields `None`, and nothing ever raises on untrusted input. `verify_detailed()`
 says *why* with the `Signature-Error` code of draft-hardt-httpbis-signature-key exactly
@@ -71,14 +109,33 @@ headers = signer.sign("POST", url, {"content-type": "application/json"})
 resp = httpx.post(url, json=body, headers=headers)
 ```
 
+`headers` now carries (values shortened):
+
+```text
+content-type:    application/json
+Signature-Agent: "https://myagent.example"
+Signature-Input: sig1=("@method" "@authority" "@path" "signature-agent");created=1796102314;
+                 keyid="BTd4PmkX…";alg="ed25519";expires=1796102614;tag="web-bot-auth"
+Signature:       sig1=:g7Pk5Qc4…:
+```
+
 Generate a key and the ready-to-publish `/.well-known/` files in one command:
 
 ```bash
 regent-httpsig keygen --agent https://myagent.example --out ./well-known/
 ```
 
+```text
+# Keep this secret — it IS your agent's identity:
+# keyid (RFC 7638 thumbprint): NXlkuIrk…
+# Wrote ./well-known/http-message-signatures-directory and jwks.json
+# Serve them at https://myagent.example/.well-known/
+AGENT_KEY_SEED=…
+```
+
 Publish the directory at `https://myagent.example/.well-known/http-message-signatures-directory`
-and every Web Bot Auth verifier on the internet can now identify your agent.
+and Web Bot Auth verifiers can fetch your key and verify your agent's signatures. Some also
+ask you to register the agent first (Cloudflare's verified bots and signed agents do).
 
 The same key signs as an **AAuth agent** (-11 §11.3.3) — the token in `Signature-Key`,
 the required components covered, `Content-Digest` computed when there is a body:
@@ -94,22 +151,36 @@ dwk="aauth-person.json")` — publish `.jwks()` at your metadata document's `jwk
 
 ## What exactly is verified
 
+Drafts as checked on the IETF datatracker on 1 December 2026: Web Bot Auth is
+`draft-ietf-webbotauth-httpsig-protocol-01` (29 October 2026), which replaces
+`draft-meunier-web-bot-auth-architecture` (last revision -05, expired 3 September 2026);
+AAuth is `draft-hardt-oauth-aauth-protocol-11` (25 September 2026), with
+`draft-hardt-httpbis-signature-key-09` (13 September 2026) for `Signature-Key` and
+`Signature-Error`, and `draft-hardt-aauth-budgets-00` (28 September 2026) for budgets.
+
 | Check | Status |
 |---|---|
 | RFC 9421 Appendix B.2.6 Ed25519 vector (byte-exact) | ✅ in CI |
-| Web Bot Auth draft -05 A.2.2 — sf-dictionary `Signature-Agent` covered with `;key=` | ✅ in CI¹ |
-| Web Bot Auth A.2.3 — legacy sf-string form (**what OpenAI ships in production**) | ✅ in CI |
+| Web Bot Auth -01 Appendix E.2.1 — sf-dictionary `Signature-Agent`, member keyed by the label, covered with `;key=` | ✅ in CI |
+| Web Bot Auth -01 Appendix E.2.2 — legacy sf-string form (what OpenAI's Cloud browser sends) | ✅ in CI |
+| Web Bot Auth architecture -05 A.2.2 — member keyed differently from the label (`;key="agent2"`) | ✅ in CI¹ |
+| Web Bot Auth -01 §5.2 rules: `@authority` (or `@target-uri`) and the `Signature-Agent` member covered, `expires` required with no grace, `created` at most 5 s ahead, attribution only to the covered member, member values resolved directly as JWK Sets, directories answered `200` only | ✅ in CI |
+| Externally generated Web Bot Auth fixtures ([issue #2](https://github.com/regent-protocol/regent-httpsig/issues/2), CC0): valid, tampered `@authority`, expired by 1 s, `created` in the future, unknown keyid, swapped `Signature-Agent`, wrong tag, replay (with a guard) | ✅ in CI |
 | Sign → verify roundtrip (fresh keys, full pipeline) | ✅ in CI |
 | AAuth -11 agent / person / auth tokens (`cnf.jwk` proof of possession, required components, body digest, 60 s `created` window, RS-51 token time, fully-specified algs, Ed25519 + ES256 possession keys) | ✅ in CI |
-| AAuth -11 server scheme (`jwks_uri` with `id`/`dwk`/`kid`, `issuer_mismatch`, key rotation refetch) | ✅ in CI |
+| AAuth -11 server scheme (`jwks_uri` with `id`/`dwk`/`kid`, `issuer_mismatch`, key rotation refetch; `verify()` only for pinned servers; `keyid` = thumbprint) | ✅ in CI |
 | Every -11 §11.3.4 Signature-Error code, `revoked_jwt` via the revocation record, RS-52 case-exact ids | ✅ in CI |
+| Key members in canonical base64url only; one RFC 7638 thumbprint per key (RFC 7638 §3.1 example) | ✅ in CI |
+| Replay guard on both paths, keyed on the signature base (an ECDSA signature's twin is still a replay) | ✅ in CI |
 | Signed by [`aauth-signing`](https://github.com/christian-posta/aauth-python-library) (jwt scheme, keyid-less) → verified | ✅² |
 | Tampered request / expired signature / wrong directory key rejected | ✅ in CI |
 
-¹ The signature bytes printed in the draft's own A.2.2 example do **not** verify over the
-draft's own signature base (the legacy A.2.3 vector and RFC 9421 B.2.6 both do, so the defect
-is in the example, not the canonicalization). Ed25519 is deterministic, so our test pins the
-vector re-signed with the same RFC test key over the same byte-exact base — reported upstream.
+¹ The signature bytes printed in the -05 A.2.2 example do **not** verify over that draft's
+own signature base (its legacy A.2.3 vector and RFC 9421 B.2.6 both do, so the defect is in
+the example, not the canonicalization). Ed25519 is deterministic, so our test pins the vector
+re-signed with the same RFC test key over the same byte-exact base — reported upstream. The
+-01 dictionary vector (E.2.1) verifies as printed; -01's legacy vector (E.2.2) is the -05 A.2.3
+one unchanged.
 
 ² Cross-library interop with `aauth-signing`'s jwt scheme: token layer, `cnf.jwk` proof of
 possession and canonicalization all verify. Its signers correctly omit the optional `keyid`
@@ -120,11 +191,19 @@ keyid-less shape is pinned in CI.
 
 ## Both dialects, one verifier
 
-- **Web Bot Auth** (`draft-meunier-web-bot-auth-architecture`): key discovery via
-  `{Signature-Agent}/.well-known/http-message-signatures-directory`. Both wire forms of
-  `Signature-Agent` are accepted — the current sf-dictionary and the legacy bare sf-string
-  OpenAI actually sends.
-- **AAuth** (`draft-hardt-oauth-aauth-protocol-11`): the agent carries its token in
+- **Web Bot Auth** (`draft-ietf-webbotauth-httpsig-protocol-01`, checked 1 December 2026):
+  the agent signs with `tag="web-bot-auth"` and names its key directory in `Signature-Agent`.
+  Both wire forms are accepted: the sf-dictionary -01 asks signers to send
+  (`Signature-Agent: sig1="https://…"`, covered as `"signature-agent";key="sig1"`; Google-Agent
+  sends this form) and the legacy bare sf-string OpenAI's Cloud browser sends
+  (`"https://chatgpt.com"`). **-01 changes where the keys are**: every member value is now
+  a URL fetched directly as the JWK Set. A bare origin, which is what deployed signers send,
+  still resolves to `{origin}/.well-known/http-message-signatures-directory`, as in every
+  earlier draft; any other https URL is fetched as the JWK Set itself and is the identifier
+  (`sig.agent`), without its query. A signature is attributed only to the member it covers.
+  -01's defaults are enforced (see [Configuration](#configuration)); stricter ones are yours to set.
+- **AAuth** (`draft-hardt-oauth-aauth-protocol-11`, the current revision on 1 December 2026):
+  the agent carries its token in
   `Signature-Key` under the `jwt` scheme — an agent token (`aa-agent+jwt`), a person token
   (`aa-person+jwt`, opt-in via `HttpsigConfig.resource_url`) or an auth token
   (`aa-auth+jwt`, pinned via `trusted_ps`); the issuer's JWKS, discovered through
@@ -231,12 +310,21 @@ request chooses its `Signature-Agent`. regent-httpsig ships with the guard rails
 
 - **SSRF protection by default**: https-only, every resolved IP must be public (catches
   `169.254.169.254`, loopback, private ranges, DNS names mapping to internal services),
-  redirects never followed, responses size-capped.
+  redirects never followed, anything but `200` refused, responses size-capped.
 - **Bounded caching**: per-instance TTL cache with eviction — a keyid-spam attack can't
   grow memory; failures are negative-cached so a dead origin can't be used to slow you down.
-- **A valid signature proves key possession — not trustworthiness.** `VerifiedSignature.trusted`
-  reflects only your configured allow-list; deciding *whether to trust* a key is your policy
-  layer's job.
+- **One key, one keyid.** Key members are read only from canonical base64url, and `keyid` is
+  the RFC 7638 thumbprint of the key that verified, in every scheme — never a label the
+  signer chose. A server (`jwks_uri`) signature names its own `kid`, so `verify()` accepts
+  one only from a server you pinned in `trusted_ps`.
+- **Attribution by coverage.** A Web Bot Auth signature is attributed only to the
+  `Signature-Agent` member it covers, never to "the first member", and a member with
+  parameters or a URL with userinfo is not used.
+- **A valid signature proves key possession — not trustworthiness, authorization, consent or
+  freshness** ([above](#what-a-valid-signature-proves-and-what-it-does-not)).
+  `VerifiedSignature.trusted` reflects only your configured allow-list; deciding *whether to
+  trust* a key is your policy layer's job, and replays are stopped only by a
+  [replay guard](#replay) or by your own idempotency.
 
 Known sharp edges of the underlying ecosystem, already handled: the upstream
 `http-message-signatures` library cannot resolve RFC 9421 `;key=` dictionary members (we
@@ -247,10 +335,10 @@ declare it).
 ## Configuration
 
 ```python
-from regent_httpsig import HttpsigConfig, HttpsigVerifier
+from regent_httpsig import HttpsigConfig, HttpsigVerifier, InMemoryReplayGuard
 
 verifier = HttpsigVerifier(HttpsigConfig(
-    trusted_agents=frozenset({"https://chatgpt.com", "https://operator.openai.com"}),
+    trusted_agents=frozenset({"https://chatgpt.com"}),
     max_age_hours=25,              # Web Bot Auth: reject signatures created earlier than this
     wba_required_components=("@authority", "signature-agent"),  # Web Bot Auth: -01 minimum
     wba_require_expires=True,      # Web Bot Auth: -01 makes `expires` a MUST
@@ -259,7 +347,8 @@ verifier = HttpsigVerifier(HttpsigConfig(
     resource_url="https://api.example",                    # accept person / auth tokens for us
     trusted_ps={"https://ps.example": ""},                 # pinned issuers ("" = discover the JWKS)
     cache_ttl=600,                 # key-directory cache seconds
-), is_revoked=meter.is_revoked)    # optional: name revoked tokens as revoked
+), is_revoked=meter.is_revoked,    # optional: name revoked tokens as revoked
+   replay_guard=InMemoryReplayGuard())  # optional: refuse a signature seen before (per process)
 ```
 
 Pass your app's shared client to reuse its pool: `HttpsigVerifier(http_client=my_async_client)`.
@@ -312,12 +401,23 @@ makes the verifier refuse rather than accept an unchecked signature.
 
 - Web Bot Auth and AAuth are **IETF drafts** (RFC 9421 itself is a final standard). We track
   the drafts; breaking draft changes land as minor releases while we're 0.x.
-- Web Bot Auth is **Ed25519 only** — it's what the agent ecosystem ships. AAuth
+- Web Bot Auth is **Ed25519 only**. The directories checked on 1 December 2026
+  (chatgpt.com, agent.bot.goog) publish Ed25519 keys; -01 allows any registered algorithm
+  (its vectors include RSA-PSS), and such signatures are refused here. AAuth
   possession keys may be Ed25519 or P-256 (ES256); RS256 is accepted for issuer keys.
 - On the AAuth path a request with a body **must** cover `content-digest` and
   `content-type` (-11 §11.3.3.1) and the digest is checked against the body you pass;
-  the FastAPI layer reads the body for you. Web Bot Auth keeps its per-route choice.
-- Not in 0.7.0: issuing person/resource tokens, missions, the `202` deferred
+  the FastAPI layer reads the body for you. On the Web Bot Auth path -01 requires no body
+  coverage; list `content-digest` in `wba_required_components` to require it.
+- Web Bot Auth, not done: only the first `web-bot-auth` signature of a request is verified
+  (-01 lets a request carry several); directory response signatures (-01 Appendix B) are not
+  checked; known test keys are not refused (-01 §6.8, a SHOULD); directories are cached for a
+  fixed `cache_ttl`, not by their `Cache-Control`, and an unknown keyid does not trigger a
+  refetch; the directory's media type is not checked.
+- `EgressSigner` still sends the legacy sf-string `Signature-Agent`, which -01 keeps only for
+  migration (signers MUST send the dictionary form). It is what OpenAI's Cloud browser sends.
+- The in-memory replay guard is per process (see [Replay](#replay)).
+- Not in 0.8: issuing person/resource tokens, missions, the `202` deferred
   `requirement=auth-token`, federated mode — the PS half of the protocol.
 
 ## Related projects
@@ -329,5 +429,5 @@ makes the verifier refuse rather than accept an unchecked signature.
 
 ---
 
-Built and battle-tested in production by [Regent Protocol](https://regentprotocol.org) —
-runtime control and identity for AI agents. Apache-2.0.
+Built by [Regent Protocol](https://regentprotocol.org) — runtime control and identity for
+AI agents. Apache-2.0.

@@ -11,7 +11,7 @@ from regent_httpsig.fastapi import RequiredSignatureDep, SignatureDep, VerifiedS
 
 app = FastAPI()
 attach(app, HttpsigVerifier(HttpsigConfig(
-    trusted_agents=frozenset({"https://chatgpt.com", "https://operator.openai.com"}),
+    trusted_agents=frozenset({"https://chatgpt.com"}),
 )))
 
 
