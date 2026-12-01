@@ -379,6 +379,33 @@ async def test_member_value_resolved_directly_as_a_jwk_set(monkeypatch) -> None:
     assert sig.agent == jwks
 
 
+async def test_one_jwk_set_url_one_identifier_whatever_the_spelling() -> None:
+    """-01 §5.5 compares identifiers after RFC 3986 §6.2.2 normalisation so an
+    agent cannot mint one identifier per spelling: dot segments are removed,
+    percent-encoded unreserved characters decoded, hex digits uppercased.
+    0.8.0 as first built reported '/x/../k/jwks.json' as a second identifier
+    while fetching the same document."""
+    bot = Bot()
+    fetched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(200, json=bot.directory())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = HttpsigVerifier(HttpsigConfig(insecure_hosts=frozenset({"bot.example"})),
+                               http_client=client)
+    agents = set()
+    for path in ("/k/jwks.json", "/x/../k/jwks.json", "/./k/jwks.json", "/%6B/jwks.json",
+                 "/k/./jwks.json"):
+        h = wba_sign(bot, "GET", URL, agent=f'sig1="{BOT}{path}"',
+                     covered=('"@authority"', '"signature-agent";key="sig1"'))
+        agents.add(_ok(await verifier.verify_detailed("GET", URL, h)).agent)
+    await client.aclose()
+    assert agents == {f"{BOT}/k/jwks.json"}
+    assert set(fetched) == {f"{BOT}/k/jwks.json"}
+
+
 async def test_claims_say_exactly_where_the_key_came_from(monkeypatch) -> None:
     """sig.agent is an identifier (no query); claims keep the URL that was
     fetched and the key it gave, so a relying party can store both."""

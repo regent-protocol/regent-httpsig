@@ -46,6 +46,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -135,8 +136,10 @@ def _split_agent_url(value: str) -> tuple[str, str, str] | None:
     and are identified by the origin — what every Web Bot Auth signer sends
     today, and the identifier 0.7 reported. Any other URL is the JWK Set itself
     (-01 §5.5), identified by the URL without its query. Identifiers are
-    normalized (scheme and host lowercase, default port dropped) so one key set
-    is not reported under several spellings."""
+    normalized as -01 §5.5 asks (RFC 3986 §6.2.2 and §6.2.3: scheme and host
+    lowercase, default port dropped, percent-encoded unreserved characters
+    decoded and other escapes uppercased, dot segments removed) so one key set
+    is not reported under several spellings; the normalized URL is fetched."""
     try:
         parts = urlsplit(value.strip())
         scheme = parts.scheme.lower()
@@ -151,10 +154,39 @@ def _split_agent_url(value: str) -> tuple[str, str, str] | None:
     if port is not None and port != default:
         hostport += f":{port}"
     origin = f"{scheme}://{hostport}"
-    if parts.path in ("", "/", WBA_DIRECTORY_PATH):
+    path = _normalize_path(parts.path)
+    if path in ("", "/", WBA_DIRECTORY_PATH):
         return scheme, origin + WBA_DIRECTORY_PATH, origin
-    fetch = origin + parts.path + (f"?{parts.query}" if parts.query else "")
-    return scheme, fetch, origin + parts.path
+    fetch = origin + path + (f"?{parts.query}" if parts.query else "")
+    return scheme, fetch, origin + path
+
+
+_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _normalize_path(path: str) -> str:
+    """RFC 3986 §6.2.2 for a path: percent-encoding (unreserved characters
+    decoded, other escapes in uppercase hex), then §5.2.4 dot-segment removal."""
+    def escape(match: re.Match[str]) -> str:
+        char = chr(int(match.group(1), 16))
+        return char if char in _UNRESERVED else "%" + match.group(1).upper()
+
+    path = _PERCENT.sub(escape, path)
+    if not path.startswith("/"):
+        return path
+    segments = path.split("/")[1:]
+    out: list[str] = []
+    for i, segment in enumerate(segments):
+        last = i == len(segments) - 1
+        if segment in (".", ".."):
+            if segment == ".." and out:
+                out.pop()
+            if last:
+                out.append("")
+            continue
+        out.append(segment)
+    return "/" + "/".join(out)
 
 
 def _register_fully_specified_algs() -> None:

@@ -34,8 +34,12 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
 - **Web Bot Auth attribution**: a signature is attributed only to the
   `Signature-Agent` member it covers (0.7 took the first member); a member
   with parameters, a non-https URL or a URL with userinfo is not used.
-  `sig.agent` is normalized (lowercase scheme and host, default port and a
-  trailing `/` dropped), and so are `trusted_agents` entries when compared.
+  `sig.agent` is normalized as -01 §5.5 asks (RFC 3986 §6.2.2/§6.2.3:
+  lowercase scheme and host, default port dropped, percent-encoded
+  unreserved characters decoded, other escapes uppercased, dot segments
+  removed; a bare origin loses its trailing `/`), and so are
+  `trusted_agents` entries when compared. The normalized URL is the one
+  fetched.
 - **Web Bot Auth key location** (-01 §5.5): a `Signature-Agent` URL with a
   path is fetched directly as the JWK Set and is the identifier (without
   its query); a bare origin, or the well-known URL itself, still resolves
