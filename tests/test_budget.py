@@ -323,7 +323,7 @@ def _app(verifier: HttpsigVerifier, **mw_kwargs: Any) -> FastAPI:
 
 
 def _mock_fetch(mapping: dict[str, dict[str, Any]]):  # type: ignore[no-untyped-def]
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return mapping.get(url)
     return fetch
 

@@ -55,6 +55,13 @@ class HttpsigConfig:
     # `expires`: the longest age of `created`). None = no bound beyond
     # max_age_hours; -01 only RECOMMENDS at most 24 hours. For money: 300.
     wba_max_validity_seconds: int | None = None
+    # Web Bot Auth directories only (-01 §6.10): when a refetch fails, the last
+    # good copy keeps being served for at most this many seconds after it went
+    # stale (cache_ttl after it was fetched); then a failed refetch is a failure.
+    # Bounds how long a key the operator removed can verify while whoever can
+    # make the refetch fail (an outage, a DoS of the directory host) keeps it so.
+    # AAuth issuer and server JWKS are not served stale.
+    wba_max_stale_seconds: float = 600.0
     # AAuth -11 §11.3.4 step 3: the signature validity window for `created`, in
     # seconds. Older than the window → invalid_signature; further ahead of our
     # clock → clock_skew. The same window bounds a token's `iat` (§11.5.2).

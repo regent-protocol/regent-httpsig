@@ -108,7 +108,7 @@ def _verifier(docs: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
               config: HttpsigConfig | None = None) -> HttpsigVerifier:
     verifier = HttpsigVerifier(config)
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return docs.get(url)
 
     monkeypatch.setattr(verifier, "_fetch_json", fetch)
@@ -512,6 +512,104 @@ async def test_a_failed_refetch_keeps_the_cached_keys() -> None:
     await client.aclose()
 
 
+async def test_the_stale_copy_has_a_limit(monkeypatch) -> None:
+    """Review finding: while refetches fail (5xx, timeout, the directory host
+    under DoS) a key the operator removed kept verifying for ever. The last good
+    copy is served for at most wba_max_stale_seconds after it went stale."""
+    bot = Bot()
+    answer = {"status": 200}
+    clock = [1000.0]
+    monkeypatch.setattr(verify_mod, "_monotonic", lambda: clock[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(answer["status"], json=bot.directory())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = HttpsigVerifier(HttpsigConfig(insecure_hosts=frozenset({"bot.example"}),
+                                             cache_ttl=10, negative_cache_ttl=1,
+                                             wba_max_stale_seconds=60),
+                               http_client=client)
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    answer["status"] = 503  # the key is removed upstream, and every refetch fails
+    for t in (1011, 1040, 1069):  # stale since 1010; served until 1010 + 60
+        clock[0] = t
+        _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    for t in (1071, 1200, 100_000):
+        clock[0] = t
+        _error(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    await client.aclose()
+
+
+def _aauth_issuer_over_http(monkeypatch, answer: dict[str, Any]):
+    """An AAuth issuer served through a mock transport (so the cache is real)."""
+    import jwt as pyjwt
+
+    from regent_httpsig import EgressSigner, generate_seed
+    from regent_httpsig.verify import _register_fully_specified_algs
+
+    _register_fully_specified_algs()
+    iss = "https://issuer.example"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/aauth-agent.json":
+            return httpx.Response(200, json={"issuer": iss, "jwks_uri": f"{iss}/jwks"})
+        return httpx.Response(answer["status"], json={"keys": answer["keys"]})
+
+    def sign(priv: Ed25519PrivateKey, kid: str) -> dict[str, str]:
+        agent = EgressSigner(seed=generate_seed(), signature_agent=iss)
+        now = int(time.time())
+        token = pyjwt.encode({"iss": iss, "sub": "a", "iat": now, "exp": now + 600,
+                              "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                             priv, algorithm="Ed25519", headers={"typ": "aa-agent+jwt", "kid": kid})
+        return agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token)
+
+    def jwk(priv: Ed25519PrivateKey, kid: str) -> dict[str, str]:
+        return {"kty": "OKP", "crv": "Ed25519", "alg": "Ed25519", "kid": kid,
+                "x": b64url(priv.public_key().public_bytes_raw())}
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return client, sign, jwk
+
+
+async def test_aauth_issuer_keys_keep_the_07_failure_behaviour(monkeypatch) -> None:
+    """-01 §6.10 is about Web Bot Auth directories. An AAuth issuer's JWKS keeps
+    0.7.x behaviour: once its cache entry expires, a failed refetch fails."""
+    clock = [1000.0]
+    monkeypatch.setattr(verify_mod, "_monotonic", lambda: clock[0])
+    old = Ed25519PrivateKey.generate()
+    answer: dict[str, Any] = {"status": 200}
+    client, sign, jwk = _aauth_issuer_over_http(monkeypatch, answer)
+    answer["keys"] = [jwk(old, "k1")]
+    verifier = HttpsigVerifier(HttpsigConfig(cache_ttl=10, negative_cache_ttl=1),
+                               http_client=client)
+    monkeypatch.setattr(verify_mod, "assert_public_url", _no_dns)
+    _ok(await verifier.verify_detailed("POST", URL, sign(old, "k1")))
+    answer["status"] = 503
+    clock[0] = 1011
+    _error(await verifier.verify_detailed("POST", URL, sign(old, "k1")))
+    await client.aclose()
+
+
+async def test_aauth_issuer_rotation_refetches_the_jwks(monkeypatch) -> None:
+    """A token naming a kid the cached JWKS lacks makes the verifier refetch it
+    once (key rotation, -11 §11.4). This catches _cache_forget becoming a no-op:
+    the cache is real here, not a mocked fetch."""
+    old, new = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    answer: dict[str, Any] = {"status": 200}
+    client, sign, jwk = _aauth_issuer_over_http(monkeypatch, answer)
+    answer["keys"] = [jwk(old, "k1")]
+    verifier = HttpsigVerifier(http_client=client)  # default cache_ttl: 600 s
+    monkeypatch.setattr(verify_mod, "assert_public_url", _no_dns)
+    _ok(await verifier.verify_detailed("POST", URL, sign(old, "k1")))
+    answer["keys"] = [jwk(old, "k1"), jwk(new, "k2")]  # the issuer rotates
+    _ok(await verifier.verify_detailed("POST", URL, sign(new, "k2")))
+    await client.aclose()
+
+
+async def _no_dns(url: str, allow_hosts: frozenset[str] = frozenset()) -> None:
+    return None
+
+
 BASE = ('"@method"', '"@authority"', '"@path"', '"signature-agent"')
 
 
@@ -728,7 +826,7 @@ async def test_issue2_fixtures(monkeypatch, name: str, url: str, agent: str, sig
 
 
 def _static(docs: dict[str, dict[str, Any]]):
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return docs.get(url)
 
     return fetch

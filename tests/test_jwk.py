@@ -199,7 +199,7 @@ async def test_web_bot_auth_directory_with_a_respelled_key_is_refused(monkeypatc
     assert old_keyid != signer.keyid
     verifier = HttpsigVerifier()
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return {"keys": [{**alt, "kid": old_keyid}]}
 
     monkeypatch.setattr(verifier, "_fetch_json", fetch)
@@ -219,7 +219,7 @@ async def test_directory_key_selected_by_kid_label_reports_the_thumbprint(monkey
                           {**other.public_jwk, "kid": signer.keyid}]}  # a kid that lies
     verifier = HttpsigVerifier()
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return directory
 
     monkeypatch.setattr(verifier, "_fetch_json", fetch)
@@ -265,7 +265,7 @@ def _token(priv: Ed25519PrivateKey, cnf: dict[str, Any]) -> str:
 def _verifier(docs: dict[str, dict[str, Any]], monkeypatch) -> HttpsigVerifier:
     verifier = HttpsigVerifier()
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return docs.get(url)
 
     monkeypatch.setattr(verifier, "_fetch_json", fetch)

@@ -121,6 +121,11 @@ def _now() -> int:
     return int(time.time())
 
 
+def _monotonic() -> float:
+    """The directory cache's clock (one place, so its expiry can be tested)."""
+    return time.monotonic()
+
+
 def _covers(covered: list[str], component: str, *, target_uri: bool = False) -> bool:
     if component in covered:
         return True
@@ -411,8 +416,9 @@ class HttpsigVerifier:
         self._http = http_client
         self._owns_client = http_client is None
         self._is_revoked = is_revoked
-        # url -> (expires_monotonic, parsed JSON | None for negative entries)
-        self._cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        # url -> (expires_monotonic, parsed JSON | None for negative entries,
+        #         monotonic time until which a failed refetch may serve it stale)
+        self._cache: dict[str, tuple[float, dict[str, Any] | None, float]] = {}
 
     async def verify(
         self, method: str, url: str, headers: Mapping[str, str],
@@ -492,37 +498,40 @@ class HttpsigVerifier:
 
     def _cache_get(self, url: str) -> tuple[bool, dict[str, Any] | None]:
         entry = self._cache.get(url)
-        if entry and entry[0] > time.monotonic():
+        if entry and entry[0] > _monotonic():
             return True, entry[1]
         return False, None
 
-    def _cache_put(self, url: str, doc: dict[str, Any] | None, ttl: float) -> None:
+    def _cache_put(self, url: str, doc: dict[str, Any] | None, ttl: float,
+                   stale_until: float = 0.0) -> None:
         if url not in self._cache and len(self._cache) >= self.config.cache_max_entries:
             # Evict the soonest-to-expire entry; bounds memory against keyid spam.
             self._cache.pop(min(self._cache, key=lambda k: self._cache[k][0]), None)
-        self._cache[url] = (time.monotonic() + ttl, doc)
+        self._cache[url] = (_monotonic() + ttl, doc, stale_until)
 
     def _cache_forget(self, url: str) -> None:
-        """Make the next read refetch ``url`` — without dropping what it last
-        served, which stays the answer if that refetch fails (-01 §6.10)."""
-        entry = self._cache.get(url)
-        if entry is not None:
-            self._cache[url] = (0.0, entry[1])
+        self._cache.pop(url, None)
 
-    async def _fetch_json(self, url: str) -> dict[str, Any] | None:
+    async def _fetch_json(self, url: str, *, stale_ok: bool = False) -> dict[str, Any] | None:
         """Fetch an attacker-nameable identity document safely: https-only
         (except allow-listed dev hosts), public-IP-only, size-capped, cached.
 
-        A failed fetch is not evidence (-01 §6.10): if the document was fetched
-        before, the last good copy keeps being served (and the failure is
-        retried after ``negative_cache_ttl``). Only a successful fetch replaces
-        it — including one that no longer contains a key, which is how a
-        removed key stops verifying."""
+        ``stale_ok`` (Web Bot Auth directories, -01 §6.10): a failed refetch is
+        not evidence, so the last good copy keeps being served — for at most
+        ``wba_max_stale_seconds`` after it went stale, after which a failed
+        refetch is a failure. Only a successful fetch replaces the copy,
+        including one that no longer lists a key, which is how a removed key
+        stops verifying. Without it (AAuth issuer and server JWKS) a failure
+        is a failure, as in 0.7."""
         cfg = self.config
         hit, doc = self._cache_get(url)
         if hit:
             return doc
-        stale = self._cache.get(url, (0.0, None))[1]
+        entry = self._cache.get(url)
+        now = _monotonic()
+        stale, stale_until = None, 0.0
+        if stale_ok and entry is not None and entry[1] is not None and now < entry[2]:
+            stale, stale_until = entry[1], entry[2]
         try:
             parsed = urlsplit(url)
             if parsed.scheme != "https" and parsed.hostname not in cfg.insecure_hosts:
@@ -545,10 +554,15 @@ class HttpsigVerifier:
                 raise ValueError("directory is not a JSON object")
         except Exception as exc:  # noqa: BLE001 — any failure = unverifiable, not fatal
             logger.info("directory fetch failed url=%s: %s", url, str(exc)[:200])
-            # The last good copy (or None) for negative_cache_ttl, then retry.
-            self._cache_put(url, stale, cfg.negative_cache_ttl)
+            # The last good copy (or None) for negative_cache_ttl, then retry —
+            # never past the end of its stale allowance.
+            ttl = float(cfg.negative_cache_ttl)
+            if stale is not None:
+                ttl = min(ttl, stale_until - now)
+            self._cache_put(url, stale, ttl, stale_until)
             return stale
-        self._cache_put(url, doc, cfg.cache_ttl)
+        until = now + cfg.cache_ttl + cfg.wba_max_stale_seconds if stale_ok else 0.0
+        self._cache_put(url, doc, cfg.cache_ttl, until)
         return doc
 
     async def _jwks_key(self, jwks_url: str, kid: str | None) -> dict[str, Any]:
@@ -605,7 +619,7 @@ class HttpsigVerifier:
         if not isinstance(keyid, str) or not keyid:
             raise _refuse("invalid_signature", "keyid parameter is required")
         fetch_url, agent = self._wba_directory(headers, label)
-        directory = await self._fetch_json(fetch_url)
+        directory = await self._fetch_json(fetch_url, stale_ok=True)
         if not directory:
             raise _refuse("invalid_signature", f"key directory {fetch_url} is unavailable")
         selected = _wba_select(directory, keyid)

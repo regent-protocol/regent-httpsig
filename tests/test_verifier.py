@@ -34,7 +34,7 @@ URL = "https://api.example/v1/orders"
 
 
 def _mock_fetch(mapping: dict[str, dict[str, Any]]):
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return mapping.get(url)
 
     return fetch
@@ -303,7 +303,7 @@ async def test_aauth_unknown_kid_refetches_once_then_unknown_key(
     docs = _docs(issuer_jwk)
     verifier = HttpsigVerifier()
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         calls.append(url)
         return docs.get(url)
 

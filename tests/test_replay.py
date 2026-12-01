@@ -39,7 +39,7 @@ RFC_JWK = {"kty": "OKP", "crv": "Ed25519", "x": "JrQLj5P_89iXES9-vFgrIy29clF9CC_
 
 
 def _fetch(docs: dict[str, dict[str, Any]]):
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return docs.get(url)
 
     return fetch
