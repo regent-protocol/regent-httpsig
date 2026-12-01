@@ -85,6 +85,16 @@ class HttpsigConfig:
     # Hosts exempt from the https-only + public-IP SSRF guard (local dev only —
     # e.g. frozenset({"localhost"})). Leave empty in production.
     insecure_hosts: frozenset[str] = field(default_factory=frozenset)
+    # FastAPI layer only: this service's public origin(s), e.g.
+    # frozenset({"https://api.example"}). When set, the URL a signature is
+    # verified against is built from the configured origin that matches the
+    # request's Host (scheme included), and a signed request whose Host matches
+    # none of them is refused before verification. Unset, the URL is rebuilt
+    # from the client's Host and X-Forwarded-Proto, so a signature made for
+    # another site verifies when replayed with that site's Host unless the
+    # proxy in front passes only this service's names. Framework-free callers
+    # pass verify() the URL of their own public origin themselves.
+    public_origins: frozenset[str] = field(default_factory=frozenset)
     # AAuth -11 §11.3.1: JOSE algs must be fully-specified (RFC 9864); the
     # polymorphic "EdDSA" and keys without `alg` are refused. False is the
     # pre-cut-over behaviour kept only for private test rigs; -11 forbids it.

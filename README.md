@@ -98,11 +98,18 @@ header set and `error.problem()` its problem+json body. Use
 `regent_httpsig.fastapi.RequiredSignatureDep` when a signature must be present — the 401
 carries that header, or `AAuth-Requirement: requirement=agent-token` when nothing was signed.
 
-> **Behind a reverse proxy?** The agent signed the *public* URL
-> (`https://api.example/…`), but your ASGI server sees `http://container/…`. The FastAPI
-> dependency rebuilds the signed URL from `X-Forwarded-Proto` + `Host`, so make sure your
-> proxy forwards the scheme — nginx: `proxy_set_header X-Forwarded-Proto $scheme;`.
-> If signatures mysteriously fail to verify in production, check this first.
+> **Verify against your own public URL, never one built from the client's `Host`.** The
+> signature covers `@authority`, and it binds the request to *your* site only if the URL you
+> verify against names your site. Framework-free: pass `verify()` the URL of your own public
+> origin plus the request path, not one assembled from the `Host` header — otherwise a
+> signature made for another site verifies here when replayed with that site's `Host`.
+> FastAPI: set `HttpsigConfig(public_origins=frozenset({"https://api.example"}))`; the URL is
+> then built from the configured origin that matches `Host` (scheme included), and a signed
+> request whose `Host` is none of them is refused before verification. **Without that
+> setting the FastAPI layer rebuilds the URL from the client's `Host` and
+> `X-Forwarded-Proto`, as 0.7 did**, so the proxy in front must pass only your own names (and
+> forward the scheme — nginx: `proxy_set_header X-Forwarded-Proto $scheme;`). If signatures
+> mysteriously fail to verify in production, check the scheme first.
 
 ## Sign: get your agent past bot walls
 

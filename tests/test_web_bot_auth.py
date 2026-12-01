@@ -707,6 +707,59 @@ async def test_aauth_body_not_passed_is_refused(monkeypatch) -> None:
     assert err.code == "invalid_signature" and "not passed" in err.detail
 
 
+def _orders_app(verifier: HttpsigVerifier) -> Any:
+    from fastapi import FastAPI
+
+    from regent_httpsig.fastapi import RequiredSignatureDep, attach
+
+    app = FastAPI()
+    attach(app, verifier)
+
+    @app.get("/v1/orders")
+    async def orders(sig: VerifiedSignature = RequiredSignatureDep) -> dict[str, str]:
+        return {"agent": sig.agent}
+
+    return app
+
+
+def test_fastapi_public_origins_keep_another_sites_signature_out(monkeypatch) -> None:
+    """Re-review finding (also in 0.7): the FastAPI layer built the verified URL
+    from the client's Host header, so a signature made for another site
+    (covering @authority = that site) verified here when replayed with that
+    site's Host. With public_origins set, the URL comes from this service's own
+    origin and any other Host is refused before verification."""
+    from fastapi.testclient import TestClient
+
+    bot = Bot()
+    config = HttpsigConfig(public_origins=frozenset({"https://api.example"}))
+    client = TestClient(_orders_app(_verifier({DIRECTORY: bot.directory()}, monkeypatch,
+                                              config)))
+    theirs = wba_sign(bot, "GET", "https://other-site.example/v1/orders")
+    for host in ("other-site.example", "api.example"):
+        r = client.get("/v1/orders", headers={**theirs, "Host": host})
+        assert r.status_code == 401, (host, r.text)
+    refused = client.get("/v1/orders", headers={**theirs, "Host": "other-site.example"})
+    assert "public origin" in refused.json()["detail"]["detail"]
+    ours = wba_sign(bot, "GET", "https://api.example/v1/orders")
+    # The test client speaks plain http with no X-Forwarded-Proto: the scheme
+    # comes from the configured origin, not from the connection.
+    r = client.get("/v1/orders", headers={**ours, "Host": "api.example:443"})
+    assert r.status_code == 200 and r.json() == {"agent": BOT}
+
+
+def test_fastapi_without_public_origins_trusts_the_host_header(monkeypatch) -> None:
+    """The documented default (unchanged from 0.7): without public_origins the
+    URL is rebuilt from Host and X-Forwarded-Proto, so the proxy in front must
+    pass only this service's own names."""
+    from fastapi.testclient import TestClient
+
+    bot = Bot()
+    client = TestClient(_orders_app(_verifier({DIRECTORY: bot.directory()}, monkeypatch)))
+    theirs = wba_sign(bot, "GET", "http://other-site.example/v1/orders")
+    r = client.get("/v1/orders", headers={**theirs, "Host": "other-site.example"})
+    assert r.status_code == 200
+
+
 def test_fastapi_layer_hands_the_body_over(monkeypatch) -> None:
     """With content-digest required, RequiredSignatureDep reads the body and the
     digest is checked: the same headers with another body are refused."""

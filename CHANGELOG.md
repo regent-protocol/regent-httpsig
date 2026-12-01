@@ -120,6 +120,15 @@ guard is available. Upgrade from any 0.7.x; see the supported versions in
   `sfv.parse_covered_components()`, `sfv.signature_agent_member()`.
 - The FastAPI layer hands the body to the Web Bot Auth path when a
   `Content-Digest` is present or the configuration requires one.
+- `HttpsigConfig.public_origins` (FastAPI layer): this service's public
+  origin(s). When set, the URL a signature is verified against is built
+  from the configured origin matching `Host`, and a signed request whose
+  `Host` is none of them is refused before verification. Unset, the URL is
+  rebuilt from the client's `Host` and `X-Forwarded-Proto` as in 0.7, so a
+  signature made for another site verifies when replayed with that site's
+  `Host` unless the proxy in front passes only this service's names; the
+  README now says so, and tells framework-free callers to pass the URL of
+  their own public origin.
 
 ### Fixed
 
