@@ -384,7 +384,8 @@ verifier = HttpsigVerifier(config, replay_guard=InMemoryReplayGuard(max_entries=
 ```
 
 With a guard, the second presentation is refused with `invalid_signature` ("already used") on
-both paths. "The same" means the same key and the same signature base (every covered value plus
+both paths. Verify each request once: a second `verify()` of the same request is a replay too
+(the FastAPI dependencies and `BudgetMiddleware` share one result per request). "The same" means the same key and the same signature base (every covered value plus
 `created`, `expires` and any `nonce`), not the same `Signature` bytes — an ECDSA signature has a
 twin that verifies too — and not the label, which intermediaries may change. AAuth has no
 Signature-Error code for replay; `invalid_signature` is the code -11 already gives a signature

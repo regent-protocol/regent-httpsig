@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.8.0
+
+**Relying-party security release.** What a verified signature names is now
+the same thing in every scheme (the thumbprint of the key that verified it),
+Web Bot Auth follows draft-ietf-webbotauth-httpsig-protocol-01 (29 October
+2026), keys are read only from canonical base64url, and an opt-in replay
+guard is available. Upgrade from any 0.7.x; see the supported versions in
+`SECURITY.md`.
+
+### Breaking changes
+
+- **Server signatures on the generic path.** `verify()` / `verify_detailed()`
+  accept the `jwks_uri` server scheme only from an `id` listed in
+  `trusted_ps`; anything else is `invalid_key`.
+  `HttpsigConfig(allow_unpinned_servers=True)` restores the old behaviour.
+  `verify_server()`, the entry point for usage and revocation endpoints, is
+  unchanged in that respect.
+- **`keyid` of a server signature** is the RFC 7638 thumbprint of the JWK
+  that verified it, no longer the `kid` the server chose (still in
+  `claims["kid"]`). Code that compared a server's `keyid` with its `kid`
+  must use `claims["kid"]`.
+- **Web Bot Auth covered components** (-01 §5.2): a signature must cover
+  `@authority` (or `@target-uri`) and the `Signature-Agent` member it is
+  attributed to; otherwise `invalid_input` with `required_input`.
+  0.7 accepted any coverage, including none.
+- **Web Bot Auth `expires` is required** (-01 §5.2), and has no grace: a
+  signature checked at or after `expires` is refused (0.7 allowed 5 s
+  past it). `wba_require_expires=False` accepts signatures without
+  `expires` (their age is still bounded by `max_age_hours`).
+- **AAuth `expires`**: a request signature checked at its `expires` second
+  is refused (0.7.x refused only after it).
+- **Web Bot Auth attribution**: a signature is attributed only to the
+  `Signature-Agent` member it covers (0.7 took the first member); a member
+  with parameters, a non-https URL or a URL with userinfo is not used.
+  `sig.agent` is normalized (lowercase scheme and host, default port and a
+  trailing `/` dropped), and so are `trusted_agents` entries when compared.
+- **Web Bot Auth key location** (-01 §5.5): a `Signature-Agent` URL with a
+  path is fetched directly as the JWK Set and is the identifier (without
+  its query); a bare origin, or the well-known URL itself, still resolves
+  to `{origin}/.well-known/http-message-signatures-directory` and is
+  identified by the origin, as before.
+- **Only the first `web-bot-auth` signature** of a request is verified, on
+  its own (0.7 verified every tagged signature against the first member's
+  directory and failed if any did not verify).
+- **Web Bot Auth refusals carry specific codes** in `verify_detailed()`
+  (`invalid_input`, `clock_skew`, `invalid_signature` with a detail)
+  instead of one generic `invalid_signature`.
+- **Directories and metadata must answer `200`** exactly; 0.7 accepted any
+  2xx.
+- **Key members must be canonical base64url** (URL-safe alphabet, no
+  padding, zero unused bits, exact size; RSA in minimal octets): Web Bot
+  Auth directory keys spelled otherwise are skipped, AAuth possession,
+  issuer and server keys are `invalid_key`. `load_ed25519_jwk()` raises
+  on them. `jwk_thumbprint()` hashes the canonical re-encoding, so a
+  non-canonical JWK now has the thumbprint of the key it encodes, and a
+  member with characters outside the base64 alphabets raises `ValueError`.
+
+### Added
+
+- `HttpsigConfig.wba_required_components` (default `("@authority",
+  "signature-agent")`; `@target-uri` stands in for `@authority`, `@path`,
+  `@query`, `@scheme`; `content-digest` applies to requests with a body and
+  is checked against the body), `wba_require_expires` (default `True`),
+  `wba_max_validity_seconds` (default `None`), `allow_unpinned_servers`
+  (default `False`); `config.WBA_REQUIRED_COMPONENTS`. The README says
+  which stricter values a relying party that moves money should set.
+- Replay guard: `ReplayGuard` (one async call, `first_use(key, until)`),
+  `InMemoryReplayGuard` (bounded, per process, fails closed when full),
+  `ReplayGuardFull`, `HttpsigVerifier(replay_guard=…)`. Applied on the Web
+  Bot Auth path, the AAuth jwt path and the server scheme; keyed on the
+  scheme, the keyid and the signature base (not the `Signature` bytes: an
+  ECDSA signature has a twin that verifies too). A replay is
+  `invalid_signature`. Without a guard nothing changes.
+- A Web Bot Auth `keyid` selects a directory key by thumbprint, then by
+  `kid` (Google-Agent's directory labels its keys with short kids); the
+  reported `keyid` is always the thumbprint.
+- `jwk.b64url_decode_strict()`, `jwk.check_jwk_members()`,
+  `sfv.parse_covered_components()`, `sfv.signature_agent_member()`.
+- The FastAPI layer hands the body to the Web Bot Auth path when a
+  `Content-Digest` is present or the configuration requires one.
+
+### Fixed
+
+- Strict mypy passes again: CI on `main` had failed since 0.7.2 on unused
+  `type: ignore` comments.
+
+`http-message-signatures` stays below 2.1.
+
+## 0.7.3
+
+25 October 2026.
+
+- The `http-message-signatures` bound is `<2.1`, as 0.7.2 meant it to be
+  (0.7.2 shipped with `<3`).
+
+## 0.7.2
+
+25 October 2026. **Broken — do not use; install 0.7.3 or later.**
+
+- `http-message-signatures` 2.1.0 (19 October 2026) replaced its vendored
+  `http_sfv` module with the `http-sf` package and reworked its verifier
+  internals. 0.7.1, 0.7.0 and older resolve 2.2 on a fresh install and fail
+  at import. 0.7.2 reads the structured-field module from `http_sf.compat`
+  when the vendored one is gone, but its bound was `<3`: a fresh install
+  resolves 2.2, imports, and then fails AAuth verification at runtime.
+
 ## 0.7.1
 
 - Ship the `py.typed` marker: the package has been mypy-strict since 0.1, and
