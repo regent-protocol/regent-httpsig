@@ -666,6 +666,51 @@ async def test_a_stale_copy_served_to_web_bot_auth_never_reaches_aauth(monkeypat
     await client.aclose()
 
 
+async def test_an_aauth_refetch_does_not_take_away_a_directorys_stale_copy(monkeypatch) -> None:
+    """Round-4 finding: during an outage of a Web Bot Auth directory, an attacker
+    with their own issuer whose jwks_uri points at that directory sent a token
+    with an unknown kid; the forced refetch deleted the cache entry, stale copy
+    included, and the directory's own signatures started failing. A forced
+    refetch now only expires the entry, so the bounded stale copy survives."""
+    import jwt as pyjwt
+
+    from regent_httpsig import EgressSigner, generate_seed
+    from regent_httpsig.verify import _register_fully_specified_algs
+
+    _register_fully_specified_algs()
+    clock = [1000.0]
+    monkeypatch.setattr(verify_mod, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(verify_mod, "assert_public_url", _no_dns)
+    bot = Bot()
+    evil = "https://evil.example"
+    down = {"value": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == DIRECTORY:
+            return httpx.Response(503 if down["value"] else 200, json=bot.directory())
+        if str(request.url) == f"{evil}/.well-known/aauth-agent.json":
+            return httpx.Response(200, json={"issuer": evil, "jwks_uri": DIRECTORY})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = HttpsigVerifier(HttpsigConfig(cache_ttl=10, negative_cache_ttl=5),
+                               http_client=client)
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    down["value"] = True
+    clock[0] = 1011  # the directory is down; its stale copy is served
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    agent = EgressSigner(seed=generate_seed(), signature_agent=evil)
+    now = int(time.time())
+    token = pyjwt.encode({"iss": evil, "sub": "x", "iat": now, "exp": now + 600,
+                          "dwk": "aauth-agent.json", "cnf": {"jwk": agent.public_jwk}},
+                         Ed25519PrivateKey.generate(), algorithm="Ed25519",
+                         headers={"typ": "aa-agent+jwt", "kid": "nope"})
+    attack = agent.sign_aauth("POST", URL, {"Host": "api.example"}, token=token)
+    assert _error(await verifier.verify_detailed("POST", URL, attack)).code == "unknown_key"
+    _ok(await verifier.verify_detailed("GET", URL, wba_sign(bot, "GET", URL)))
+    await client.aclose()
+
+
 BASE = ('"@method"', '"@authority"', '"@path"', '"signature-agent"')
 
 

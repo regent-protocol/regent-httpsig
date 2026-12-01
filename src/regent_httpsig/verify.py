@@ -522,7 +522,13 @@ class HttpsigVerifier:
         self._cache[url] = (_monotonic() + ttl, doc, stale_until, last_good)
 
     def _cache_forget(self, url: str) -> None:
-        self._cache.pop(url, None)
+        """Force the next read to refetch ``url`` (AAuth key rotation). The
+        entry is expired, not deleted: the last good copy and its allowance
+        stay for Web Bot Auth readers of the same URL, so a stranger's token
+        with an unknown kid cannot take a directory's stale copy away."""
+        entry = self._cache.get(url)
+        if entry is not None:
+            self._cache[url] = (0.0, None, entry[2], entry[3])
 
     async def _fetch_json(self, url: str, *, stale_ok: bool = False) -> dict[str, Any] | None:
         """Fetch an attacker-nameable identity document safely: https-only
