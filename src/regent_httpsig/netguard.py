@@ -16,6 +16,8 @@ import ipaddress
 import socket
 from urllib.parse import urlparse
 
+import httpx
+
 __all__ = ["NotPublicURL", "assert_public_url"]
 
 
@@ -49,9 +51,16 @@ async def assert_public_url(url: str, allow_hosts: frozenset[str] = frozenset())
         raise NotPublicURL("URL has no host")
     if host in allow_hosts:
         return
+    # Resolve exactly the name httpx will connect to (IDNA 2008, as httpx
+    # encodes it). socket.getaddrinfo would encode a Unicode name with Python's
+    # IDNA 2003 codec (ß -> ss) — another host — and approve the wrong one.
+    try:
+        connect_host = httpx.URL(url).raw_host.decode("ascii")
+    except Exception as exc:  # noqa: BLE001 — httpx would not connect either
+        raise NotPublicURL(f"host {host!r} is not a valid hostname") from exc
     try:
         infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, parsed.port or None, 0, socket.SOCK_STREAM
+            socket.getaddrinfo, connect_host, parsed.port or None, 0, socket.SOCK_STREAM
         )
     except socket.gaierror as exc:
         raise NotPublicURL(f"cannot resolve host {host!r}") from exc

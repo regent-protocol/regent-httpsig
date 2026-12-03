@@ -26,7 +26,7 @@ from regent_httpsig import (
     VerifiedSignature,
     generate_seed,
 )
-from regent_httpsig.jwk import b64url
+from regent_httpsig.jwk import b64url, jwk_thumbprint
 from regent_httpsig.verify import _register_fully_specified_algs
 
 ISS = "https://issuer.example"
@@ -34,7 +34,7 @@ URL = "https://api.example/v1/orders"
 
 
 def _mock_fetch(mapping: dict[str, dict[str, Any]]):
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         return mapping.get(url)
 
     return fetch
@@ -184,6 +184,28 @@ async def test_aauth_body_must_be_covered_and_match(monkeypatch: pytest.MonkeyPa
     assert err.required_input[-2:] == ("content-digest", "content-type")
 
 
+@pytest.mark.parametrize(("expires_in", "verified"), [(1, True), (0, False)])
+async def test_aauth_signature_expires_has_no_grace(
+    monkeypatch: pytest.MonkeyPatch, expires_in: int, verified: bool,
+) -> None:
+    """A signature checked at its `expires` second is refused (0.7.x refused only
+    after it); one second before, it verifies. Same rule as Web Bot Auth."""
+    import regent_httpsig.verify as verify_mod
+    from regent_httpsig.sign import sign_request
+
+    issuer_priv, issuer_jwk = _issuer_pair()
+    agent = EgressSigner(seed=generate_seed(), signature_agent=ISS)
+    token = _agent_token(issuer_priv, agent)
+    now = int(time.time())
+    monkeypatch.setattr(verify_mod, "_now", lambda: now)
+    headers = sign_request(agent._key, "POST", URL,
+                           {"Host": "api.example", "Signature-Key": f'sig=jwt;jwt="{token}"'},
+                           covered=("@method", "@authority", "@path", "signature-key"),
+                           created=now, expires=now + expires_in)
+    result = await _verifier(_docs(issuer_jwk), monkeypatch).verify_detailed("POST", URL, headers)
+    assert isinstance(result, VerifiedSignature) is verified, result
+
+
 async def test_aauth_created_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """§11.3.4 step 3: older than the window → invalid_signature; ahead of our
     clock by more than the window → clock_skew; inside it → accepted."""
@@ -281,7 +303,7 @@ async def test_aauth_unknown_kid_refetches_once_then_unknown_key(
     docs = _docs(issuer_jwk)
     verifier = HttpsigVerifier()
 
-    async def fetch(url: str) -> dict[str, Any] | None:
+    async def fetch(url: str, **_: Any) -> dict[str, Any] | None:
         calls.append(url)
         return docs.get(url)
 
@@ -478,10 +500,12 @@ class TestServerScheme:
         assert isinstance(sig, VerifiedSignature)
         assert sig.scheme == "aauth-server" and sig.agent == "https://ps.example"
         assert sig.keyid == ps.keyid and sig.trusted is True
-        # The generic path accepts it too, as an untrusted server when not pinned.
+        # The generic path accepts it from a pinned server only (F2 below).
+        sig2 = await v.verify_detailed("POST", "https://api.example/revoke", headers, body)
+        assert isinstance(sig2, VerifiedSignature) and sig2.trusted is True
         plain = _verifier(self._docs(ps), monkeypatch)
-        sig2 = await plain.verify_detailed("POST", "https://api.example/revoke", headers, body)
-        assert isinstance(sig2, VerifiedSignature) and sig2.trusted is False
+        refused = await plain.verify_detailed("POST", "https://api.example/revoke", headers, body)
+        assert _error(refused).code == "invalid_key"
 
     async def test_server_wrong_dwk_and_mismatch(self, monkeypatch) -> None:
         ps = self._ps()
@@ -502,6 +526,60 @@ class TestServerScheme:
             "POST", "https://api.example/revoke", headers)
         assert _error(err).code == "unsupported_scheme"
         assert err.headers()["Accept-Signature-Scheme"] == "jwks_uri"
+
+
+class TestServerSchemeOnTheGenericPath:
+    """A server signature names its own ``kid``, so on the generic path it is
+    accepted only from a server the resource pinned in ``trusted_ps`` (or with
+    ``allow_unpinned_servers``), and its ``keyid`` is the RFC 7638 thumbprint
+    of the key that verified it — the same meaning ``keyid`` has in every
+    other scheme. Otherwise anyone with an https origin can publish their own
+    key under someone else's thumbprint as the kid and be reported under it."""
+
+    URL = "https://relying-party.example/api/book"
+    EVIL = "https://evil.example"
+
+    def _impostor(self, chosen_kid: str) -> tuple[ServerSigner, dict[str, Any]]:
+        signer = ServerSigner(seed=generate_seed(), server_id=self.EVIL,
+                              dwk="aauth-agent.json", kid=chosen_kid)
+        docs = {f"{self.EVIL}/.well-known/aauth-agent.json":
+                    {"issuer": self.EVIL, "jwks_uri": f"{self.EVIL}/jwks"},
+                f"{self.EVIL}/jwks": signer.jwks()}
+        return signer, docs
+
+    def _victim_keyid(self) -> str:
+        return EgressSigner(seed=generate_seed(), signature_agent=ISS).keyid
+
+    async def test_default_config_refuses_an_unpinned_server(self, monkeypatch) -> None:
+        victim = self._victim_keyid()
+        signer, docs = self._impostor(victim)
+        verifier = _verifier(docs, monkeypatch)
+        assert dict(verifier.config.trusted_ps) == {}
+        headers = signer.sign("POST", self.URL)  # called as a relying party would: no body
+        assert await verifier.verify("POST", self.URL, headers) is None
+        err = _error(await verifier.verify_detailed("POST", self.URL, headers))
+        assert err.code == "invalid_key" and self.EVIL in err.detail
+
+    async def test_keyid_is_the_thumbprint_of_the_key_that_verified(self, monkeypatch) -> None:
+        victim = self._victim_keyid()
+        signer, docs = self._impostor(victim)
+        thumbprint = jwk_thumbprint(signer.public_jwk)
+        assert thumbprint != victim
+        verifier = _verifier(docs, monkeypatch, HttpsigConfig(trusted_ps={self.EVIL: ""}))
+        headers = signer.sign("POST", self.URL)
+        for sig in (await verifier.verify("POST", self.URL, headers),
+                    await verifier.verify_server("POST", self.URL, headers)):
+            assert isinstance(sig, VerifiedSignature) and sig.scheme == "aauth-server"
+            assert sig.keyid == thumbprint
+            assert sig.claims["kid"] == victim  # the label the server chose stays visible
+
+    async def test_explicit_flag_accepts_an_unpinned_server_as_untrusted(
+            self, monkeypatch) -> None:
+        signer, docs = self._impostor(self._victim_keyid())
+        verifier = _verifier(docs, monkeypatch, HttpsigConfig(allow_unpinned_servers=True))
+        sig = await verifier.verify("POST", self.URL, signer.sign("POST", self.URL))
+        assert sig is not None and sig.scheme == "aauth-server" and sig.trusted is False
+        assert sig.keyid == jwk_thumbprint(signer.public_jwk)
 
 
 async def test_cache_is_per_instance() -> None:

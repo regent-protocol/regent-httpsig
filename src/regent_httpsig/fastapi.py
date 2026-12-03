@@ -20,10 +20,14 @@ authentication: a signed request that fails is answered ``401`` with the
 AAuth -11 §11.3.4 assigns), an unsigned one with ``AAuth-Requirement:
 requirement=agent-token`` (-11 §6.1).
 
-Proxy note: the signer signed the PUBLIC url. Behind a reverse proxy this
-dependency rebuilds it from ``X-Forwarded-Proto`` + ``Host`` — make sure your
-proxy sets ``X-Forwarded-Proto`` (nginx: ``proxy_set_header X-Forwarded-Proto
-$scheme;``), or verification will fail on the scheme mismatch.
+The signer signed the PUBLIC url. Set ``HttpsigConfig.public_origins`` to
+this service's origin(s): the URL is then built from the configured origin
+that matches ``Host``, and a signed request with any other ``Host`` is refused
+before verification. Without it this layer rebuilds the URL from the client's
+``X-Forwarded-Proto`` + ``Host`` (as 0.7 did), so a signature made for another
+site verifies when replayed with that site's Host unless the proxy in front
+passes only this service's names — and the proxy must set
+``X-Forwarded-Proto`` (nginx: ``proxy_set_header X-Forwarded-Proto $scheme;``).
 """
 
 from __future__ import annotations
@@ -55,9 +59,11 @@ from regent_httpsig.sfv import (
 from regent_httpsig.verify import (
     AAUTH_AUTH_TYP,
     AAUTH_PERSON_TYP,
+    SERVER_DWKS,
     HttpsigVerifier,
     VerificationError,
     VerifiedSignature,
+    _split_agent_url,
 )
 
 __all__ = [
@@ -71,6 +77,7 @@ __all__ = [
     "get_signature",
     "get_signature_error",
     "require_server_signature",
+    "verify_server_request",
     "signature_error_response",
 ]
 
@@ -83,14 +90,43 @@ def attach(app: FastAPI, verifier: HttpsigVerifier) -> None:
     setattr(app.state, _STATE_ATTR, verifier)
 
 
-def _public_url(request: Request) -> str:
-    """Rebuild the URL the signer signed: scheme from the proxy, authority from
-    Host — an ASGI server behind a proxy would otherwise see http://<container>."""
+def _public_url(request: Request, origins: frozenset[str] = frozenset()) -> str | None:
+    """The URL the signature is verified against.
+
+    With ``HttpsigConfig.public_origins`` set: the configured origin whose host
+    (and port) is the request's ``Host``, plus the path — or ``None`` when the
+    Host is none of them, so a signature made for another site cannot be
+    replayed here under that site's name. Without it: rebuilt from
+    ``X-Forwarded-Proto`` and ``Host`` as in 0.7 — the client's Host decides
+    ``@authority``, so the proxy in front must pass only this service's names."""
     host = request.headers.get("host") or request.url.netloc
     scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
     path = request.url.path
     query = f"?{request.url.query}" if request.url.query else ""
-    return f"{scheme}://{host}{path}{query}"
+    if not origins:
+        return f"{scheme}://{host}{path}{query}"
+    matches = []
+    for configured in origins:
+        mine = _split_agent_url(configured)
+        if mine is None:
+            continue
+        theirs = _split_agent_url(f"{mine[0]}://{host}")
+        if theirs is not None and theirs[2] == mine[2]:
+            matches.append(mine)
+    if not matches:
+        return None
+    # The same host under http and https: X-Forwarded-Proto picks, else https —
+    # never the connection's own scheme, which behind a TLS-terminating proxy
+    # is plain http whatever the client used.
+    forwarded = (request.headers.get("x-forwarded-proto") or "").strip().lower()
+    matches.sort(key=lambda m: (m[0] != forwarded, m[0] != "https", m[2]))
+    return f"{matches[0][2]}{path}{query}"
+
+
+def _not_our_origin() -> VerificationError:
+    return VerificationError(
+        "invalid_signature", "the request's Host is not one of this service's public "
+        "origins (HttpsigConfig.public_origins); refused before verification")
 
 
 def _verifier_of(request: Request) -> HttpsigVerifier:
@@ -112,12 +148,21 @@ async def _run_verifier(
         return cached if isinstance(cached, VerifiedSignature | VerificationError) else None
     outcome: VerifiedSignature | VerificationError | None = None
     if "signature" in request.headers:
-        # The -11 body rule (content-digest covered and matching) applies to the
-        # Signature-Key path; Web Bot Auth has no such rule and needs no body.
-        body = await request.body() if "signature-key" in request.headers else None
-        outcome = await verifier.verify_detailed(
-            request.method, _public_url(request), dict(request.headers), body,
-        )
+        # The body is read only when a rule needs it: the -11 body rule on the
+        # Signature-Key path; on the Web Bot Auth path a Content-Digest to check,
+        # or a configuration that requires one (-01 itself requires no body
+        # coverage, so a plain Web Bot Auth request is never buffered here).
+        needs_body = ("signature-key" in request.headers
+                      or "content-digest" in request.headers
+                      or "content-digest" in verifier.config.wba_required_components)
+        url = _public_url(request, verifier.config.public_origins)
+        if url is None:
+            outcome = _not_our_origin()
+        else:
+            body = await request.body() if needs_body else None
+            outcome = await verifier.verify_detailed(
+                request.method, url, dict(request.headers), body,
+            )
     request.state.regent_httpsig_outcome = outcome
     request.state.regent_httpsig_result = (
         outcome if isinstance(outcome, VerifiedSignature) else None)
@@ -196,15 +241,32 @@ async def require_signature(request: Request) -> VerifiedSignature:
     )
 
 
+async def verify_server_request(
+    request: Request, *, allowed_dwk: tuple[str, ...] = SERVER_DWKS,
+) -> VerifiedSignature | VerificationError:
+    """Verify a server's (PS/AS) ``jwks_uri`` signature on ``request`` with the
+    attached verifier, against the same URL the other dependencies use
+    (``HttpsigConfig.public_origins`` when set), body covered. ``allowed_dwk``
+    has the meaning it has in :meth:`HttpsigVerifier.verify_server` (the
+    metadata documents a caller may sign under; others are ``invalid_key``).
+    Never raises: pass it (or a ``functools.partial`` of it) as
+    ``authenticate_ps=`` to :func:`make_usage_endpoint` or
+    :func:`make_revocation_endpoint` instead of building the URL from
+    ``request.url``, which is the client's Host."""
+    verifier = _verifier_of(request)
+    body = await request.body()
+    url = _public_url(request, verifier.config.public_origins)
+    if url is None:
+        return _not_our_origin()
+    return await verifier.verify_server(request.method, url, dict(request.headers), body,
+                                        allowed_dwk=allowed_dwk)
+
+
 async def require_server_signature(request: Request) -> VerifiedSignature:
     """For endpoints servers call (usage, revocation): the caller must sign
     under the ``jwks_uri`` scheme (-11 §11.3.2); the body is covered. A
     failure is ``401`` + ``Signature-Error``."""
-    verifier = _verifier_of(request)
-    body = await request.body()
-    outcome = await verifier.verify_server(
-        request.method, _public_url(request), dict(request.headers), body,
-    )
+    outcome = await verify_server_request(request)
     if isinstance(outcome, VerifiedSignature):
         return outcome
     raise HTTPException(status_code=401, headers=outcome.headers(),

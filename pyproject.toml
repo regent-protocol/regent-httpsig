@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "regent-httpsig"
-version = "0.7.3"
+version = "0.8.0"
 description = "Verify and sign AI agent HTTP traffic in Python — RFC 9421 HTTP Message Signatures: Web Bot Auth (what OpenAI ships) and AAuth."
 readme = "README.md"
 license = "Apache-2.0"
@@ -42,6 +42,8 @@ fastapi = ["fastapi>=0.100"]
 Homepage = "https://github.com/regent-protocol/regent-httpsig"
 Repository = "https://github.com/regent-protocol/regent-httpsig"
 Issues = "https://github.com/regent-protocol/regent-httpsig/issues"
+Changelog = "https://github.com/regent-protocol/regent-httpsig/blob/main/CHANGELOG.md"
+"Security policy" = "https://github.com/regent-protocol/regent-httpsig/blob/main/SECURITY.md"
 
 [project.scripts]
 regent-httpsig = "regent_httpsig.cli:main"

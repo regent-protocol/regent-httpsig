@@ -20,3 +20,10 @@ Please include a minimal reproduction. PGP is available on request.
 ## Supported versions
 
 The latest minor release receives security fixes.
+
+| Version | Supported | Why |
+|---|---|---|
+| 0.8.x | yes | |
+| 0.7.3 | no | Upgrade to 0.8: it fixes how server signatures, Web Bot Auth coverage and expiry, and key spellings are verified (see `CHANGELOG.md`). |
+| 0.7.2 | no | Broken: a fresh install resolves `http-message-signatures` 2.2 and AAuth verification fails at runtime. |
+| 0.7.1 and older | no | A fresh install resolves `http-message-signatures` 2.2 and fails at import. |

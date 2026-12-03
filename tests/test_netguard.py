@@ -33,3 +33,24 @@ async def test_public_ip_allowed() -> None:
 
 async def test_allowlisted_host_bypasses() -> None:
     await assert_public_url("http://localhost:8000/x", frozenset({"localhost"}))
+
+
+async def test_resolves_the_host_httpx_will_connect_to(monkeypatch) -> None:
+    """Re-review finding: the guard resolved the name with Python's IDNA 2003
+    codec (straße -> strasse) while httpx connects to the IDNA 2008 name
+    (xn--strae-oqa), so it could approve one host and let httpx connect to
+    another. It now resolves exactly httpx's host."""
+    import httpx
+
+    from regent_httpsig import netguard
+
+    asked: list[str] = []
+
+    def fake_getaddrinfo(host: str, *args: object) -> list[tuple[object, ...]]:
+        asked.append(host)
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(netguard.socket, "getaddrinfo", fake_getaddrinfo)
+    url = "https://straße.example/.well-known/aauth-agent.json"
+    await assert_public_url(url)
+    assert asked == [httpx.URL(url).raw_host.decode("ascii")] == ["xn--strae-oqa.example"]
