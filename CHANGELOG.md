@@ -26,8 +26,8 @@ from 0.8.0 without code changes.
   balance while it was open and lowered the consumed figure when it was
   committed or timed out. It is now read as zero.
 
-The first two were reported privately, with a reproduction, by a member of
-the OpenID AAuth working group. Thank you.
+The first two were reported privately, with a reproduction, by Stéphane
+Gervais (ApexTransform), a member of the OpenID AAuth working group. Thank you.
 
 ### Known, unchanged
 
