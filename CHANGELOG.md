@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.8.1
+
+Three fixes in the budget meter (`InMemoryMeter`). Nothing else changes; upgrade
+from 0.8.0 without code changes.
+
+### Fixed
+
+- **A late commit is no longer counted twice.** When a request outlived
+  `reservation_ttl`, the timeout counted its reservation as consumed, and the
+  `commit` that followed found no reservation and added the cost again: a
+  request of 400 ended as 800 in the consumption record and in the usage
+  counters. The error was on the safe side (the agent's budget ran out early).
+  The late result now adds nothing. It takes nothing back either: a late
+  commit of a smaller cost, or a late release, leaves the full reservation
+  counted, because that figure may already have been reported. The meter
+  remembers a timed-out reservation for `retention_seconds` (two hours by
+  default); a result that arrives later than that is counted again, as before.
+- **A usage reading includes requests that have timed out.** `usage_scope`
+  and `usage_keys` read the counters without resolving timed-out
+  reservations, so such a request was missing from the usage response until
+  another call touched that person's pool.
+- **A negative cost is no cost.** `reserve` with a cost below zero (a price
+  function that returns a negative number) made a hold that raised the
+  balance while it was open and lowered the consumed figure when it was
+  committed or timed out. It is now read as zero.
+
+The first two were reported privately, with a reproduction, by a member of
+the OpenID AAuth working group. Thank you.
+
+### Known, unchanged
+
+While a request is still open on a token that has been revoked or has
+expired, the usage response carries the current `as_of` and a figure without
+that request. This follows the current Budgets draft; the question is open in
+the working group (openid/aauth-budgets issue 8, case B14) and the library
+will follow what is settled there. For a revoked token, the token's own
+consumption record is already withheld in that state.
+
 ## 0.8.0
 
 **Relying-party security release.** What a verified signature names is now

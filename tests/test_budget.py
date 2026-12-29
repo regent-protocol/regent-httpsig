@@ -177,6 +177,128 @@ async def test_meter_expired_reservation_counts_as_consumed() -> None:
     assert await meter.consumed_records(KEY) == [{"jti": "jti-1", "consumed": 400}]
 
 
+
+@pytest.mark.parametrize("touched_first", [True, False])
+async def test_meter_late_commit_is_not_counted_twice(touched_first: bool) -> None:
+    """A request that outlives ``reservation_ttl`` was counted in full when its hold
+    timed out. Its late result adds nothing: in 0.8.0 ``commit`` found no reservation
+    and added the cost again, and a request of 400 ended as 800."""
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    res = await meter.reserve(KEY, "jti-1", 400)
+    assert isinstance(res, Reservation)
+    if touched_first:  # another call resolved the hold before the request finished
+        assert await meter.remaining(KEY, "jti-1") == 600
+    assert await meter.commit(res, 400) == 600
+    assert await meter.consumed_records(KEY) == [{"jti": "jti-1", "consumed": 400}]
+    usage = await meter.usage_scope(KEY[0], KEY[1])
+    assert usage is not None and usage["all_time"] == 400
+
+
+async def test_meter_late_result_never_lowers_what_the_timeout_counted() -> None:
+    """Conservative both ways: a late commit of a smaller cost and a late release leave
+    the full hold counted. The figure may already have been reported."""
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    cheaper = await meter.reserve(KEY, "jti-1", 400)
+    released = await meter.reserve(KEY, "jti-1", 300)
+    assert isinstance(cheaper, Reservation) and isinstance(released, Reservation)
+    assert await meter.commit(cheaper, 100) == 300
+    assert await meter.release(released) == 300
+    assert await meter.consumed_records(KEY) == [{"jti": "jti-1", "consumed": 700}]
+
+
+async def test_meter_a_commit_in_time_is_counted_once_beside_a_timed_out_one() -> None:
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    slow = await meter.reserve(KEY, "jti-1", 400)
+    meter._reservation_ttl = 60                      # no clock to race: only `slow` has timed out
+    quick = await meter.reserve(KEY, "jti-1", 200)   # this call times the slow one out
+    assert isinstance(slow, Reservation) and isinstance(quick, Reservation)
+    assert await meter.commit(quick, 150) == 450
+    assert await meter.commit(slow, 400) == 450
+    assert await meter.consumed_records(KEY) == [{"jti": "jti-1", "consumed": 550}]
+
+
+
+async def test_meter_a_cost_reported_for_a_hold_that_did_not_time_out_is_still_counted() -> None:
+    """Only a timeout makes a late commit a no-op. A cost reported for a hold the meter
+    no longer has for another reason (released, then committed) is counted, as before:
+    a reported cost is never dropped."""
+    meter = InMemoryMeter()
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    res = await meter.reserve(KEY, "jti-1", 400)
+    assert isinstance(res, Reservation)
+    assert await meter.release(res) == 1000
+    assert await meter.commit(res, 250) == 750
+
+
+async def test_meter_forgets_a_timed_out_hold_after_the_retention_window() -> None:
+    """What the meter remembers about a request that never reports is bounded: an id is
+    kept for ``retention_seconds``, in which a late commit adds nothing. A request
+    cancelled mid-flight never reports at all, and its id would otherwise stay for as
+    long as the pool lives."""
+    meter = InMemoryMeter(reservation_ttl=0.0, retention_seconds=0.05)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    for _ in range(5):
+        assert isinstance(await meter.reserve(KEY, "jti-1", 10), Reservation)
+    assert await meter.remaining(KEY, "jti-1") == 950
+    assert len(meter._pools[KEY].timed_out) == 5
+    await asyncio.sleep(0.1)
+    assert await meter.remaining(KEY, "jti-1") == 950
+    assert len(meter._pools[KEY].timed_out) == 0
+
+
+async def test_a_usage_reading_resolves_timeouts_and_changes_nothing_else() -> None:
+    """A reading does not do the meter's housekeeping: an idle pool and its expired
+    grants are dropped by the calls that always dropped them."""
+    meter = InMemoryMeter(reservation_ttl=0.0, retention_seconds=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60, jkt="thumb-1")
+    meter._pools[KEY].grants["jti-1"] = (1000, 0.0)   # expired, with no clock to race
+    await asyncio.sleep(0.01)                          # and the pool idle past its retention
+    assert await meter.usage_scope(KEY[0], KEY[1]) is None
+    assert await meter.usage_keys(KEY[0], ["thumb-1"]) == {}
+    assert KEY in meter._pools and "jti-1" in meter._pools[KEY].grants
+    assert await meter.remaining(KEY, "jti-1") == 0
+    assert KEY not in meter._pools
+
+
+async def test_meter_a_negative_cost_is_no_cost() -> None:
+    """A hold below zero raised the balance while it was open, and its commit or its
+    timeout lowered what had been consumed. A price function that returns a negative
+    number is a fault of the resource; the person's figure does not move for it."""
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    meter._reservation_ttl = 60
+    paid = await meter.reserve(KEY, "jti-1", 300)
+    assert isinstance(paid, Reservation) and await meter.commit(paid, 300) == 700
+    negative = await meter.reserve(KEY, "jti-1", -200)
+    assert isinstance(negative, Reservation) and negative.amount == 0
+    assert await meter.remaining(KEY, "jti-1") == 700
+    assert await meter.commit(negative, -200) == 700
+    meter._reservation_ttl = 0.0
+    assert isinstance(await meter.reserve(KEY, "jti-1", -200), Reservation)  # left to time out
+    assert await meter.remaining(KEY, "jti-1") == 700
+    assert await meter.consumed_records(KEY) == [{"jti": "jti-1", "consumed": 300}]
+
+
+async def test_usage_counts_a_timed_out_request_before_it_is_read() -> None:
+    """``usage_scope`` read the counters without resolving timed-out holds: the request
+    was missing from the usage response until another call touched that pool."""
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)
+    assert isinstance(await meter.reserve(KEY, "jti-1", 400), Reservation)
+    usage = await meter.usage_scope(KEY[0], KEY[1])
+    assert usage is not None and usage["all_time"] == 400
+
+
+async def test_usage_per_key_counts_a_timed_out_request_too() -> None:
+    meter = InMemoryMeter(reservation_ttl=0.0)
+    await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60, jkt="thumb-1")
+    assert isinstance(await meter.reserve(KEY, "jti-1", 400), Reservation)
+    assert await meter.usage_keys(KEY[0], ["thumb-1"]) == {"thumb-1": 400}
+
+
 async def test_meter_commit_clamps_to_reservation() -> None:
     meter = InMemoryMeter()
     await meter.observe_grant(KEY, "jti-1", _claim(1000), time.time() + 60)

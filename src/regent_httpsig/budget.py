@@ -133,6 +133,9 @@ class _Pool:
     jkt_of: dict[str, str] = field(default_factory=dict)  # jti -> presenting key thumbprint
     reservations: dict[int, tuple[str, int, float]] = field(default_factory=dict)
     revoked: dict[str, float] = field(default_factory=dict)  # jti -> wall time of revocation
+    # Reservations that timed out and were counted in full: id -> when (monotonic),
+    # kept until the request reports or the retention window passes.
+    timed_out: dict[int, float] = field(default_factory=dict)
     last_activity: float = 0.0
 
 
@@ -218,12 +221,7 @@ class InMemoryMeter:
         pool = self._pools.get(key)
         if pool is None:
             return None
-        # Expired, unresolved reservations count as consumed (conservative).
-        for rid, (jti, amount, deadline) in list(pool.reservations.items()):
-            if deadline <= now:
-                pool.consumed[jti] = pool.consumed.get(jti, 0) + amount
-                del pool.reservations[rid]
-                self._record_usage(key, pool, jti, amount)
+        self._resolve_timeouts(key, pool, now)
         # Expired grants leave the pool; their consumption records remain for
         # budget_consumed reporting until the retention window passes.
         for jti, (_, exp) in list(pool.grants.items()):
@@ -236,6 +234,24 @@ class InMemoryMeter:
                 del self._jti_index[pair]
             return None
         return pool
+
+    def _resolve_timeouts(self, key: MeterKey, pool: _Pool, now: float) -> None:
+        """Expired, unresolved reservations count as consumed (conservative). The
+        id of each is remembered for the retention window, so that the request's
+        late result is not counted a second time; ids older than that are dropped
+        (they were added in time order), which bounds what a request that never
+        reports leaves behind."""
+        for rid, (jti, amount, deadline) in list(pool.reservations.items()):
+            if deadline <= now:
+                pool.consumed[jti] = pool.consumed.get(jti, 0) + amount
+                del pool.reservations[rid]
+                pool.timed_out[rid] = now
+                self._record_usage(key, pool, jti, amount)
+        while pool.timed_out:
+            oldest = next(iter(pool.timed_out))
+            if now - pool.timed_out[oldest] <= self._retention:
+                break
+            del pool.timed_out[oldest]
 
     @staticmethod
     def _drained(pool: _Pool, jti: str) -> bool:
@@ -294,6 +310,9 @@ class InMemoryMeter:
             if max_cost > remaining:
                 return InsufficientBudget(remaining=remaining,
                                           exhausted=remaining == 0)
+            # A cost below zero is no cost: such a hold raised the balance while it was
+            # open, and its commit or timeout lowered what had been consumed.
+            max_cost = max(max_cost, 0)
             rid = next(self._rids)
             pool.reservations[rid] = (jti, max_cost, now + self._reservation_ttl)
             pool.last_activity = now
@@ -308,6 +327,13 @@ class InMemoryMeter:
             if pool is None:
                 return 0
             held = pool.reservations.pop(res.rid, None)
+            if held is None and res.rid in pool.timed_out:
+                # The request outlived its reservation, and the timeout counted the hold
+                # in full. The late result adds nothing (0.8.0 added the cost again) and
+                # takes nothing back: the figure may already have been reported.
+                del pool.timed_out[res.rid]
+                pool.last_activity = now
+                return self._remaining(pool, res.jti)
             cost = min(max(actual, 0), held[1] if held else res.amount)
             pool.consumed[res.jti] = pool.consumed.get(res.jti, 0) + cost
             pool.last_activity = now
@@ -321,6 +347,7 @@ class InMemoryMeter:
             if pool is None:
                 return 0
             pool.reservations.pop(res.rid, None)
+            pool.timed_out.pop(res.rid, None)  # counted in full already; it stays counted
             return self._remaining(pool, res.jti)
 
     async def remaining(self, key: MeterKey, jti: str) -> int:
@@ -417,6 +444,12 @@ class InMemoryMeter:
         resource holds no figure — the endpoint then omits ``usage``, keeping
         "never seen" indistinguishable from "nothing consumed"."""
         async with self._lock:
+            # A timed-out request is in the figure before the figure is read. Only
+            # that: a reading drops no grant and no pool.
+            now = time.monotonic()
+            for key, pool in self._pools.items():
+                if key[0] == iss and key[1] == sub:
+                    self._resolve_timeouts(key, pool, now)
             counters = self._scope_usage.get((iss, sub))
             return None if counters is None else counters.snapshot(time.time())
 
@@ -425,6 +458,10 @@ class InMemoryMeter:
         OMITTED, never reported as zero — absence means "cannot answer", a
         present zero would be a wrong answer to an allocation decision."""
         async with self._lock:
+            now = time.monotonic()
+            for key, pool in self._pools.items():
+                if key[0] == iss:
+                    self._resolve_timeouts(key, pool, now)  # as in usage_scope
             wall = time.time()
             for pair, (_, last) in list(self._key_usage.items()):
                 if wall - last > self._usage_key_retention:
