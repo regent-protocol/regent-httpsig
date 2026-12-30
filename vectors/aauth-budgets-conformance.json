@@ -1,0 +1,262 @@
+{
+  "title": "AAuth Budgets conformance set: the resource-side cases",
+  "source": "https://github.com/openid/aauth-budgets/issues/8",
+  "spec": "openid/aauth-budgets aauth-budgets-1_0.md at 7e9ff4b, plus the proposals on issue 8 that a case names in depends_on",
+  "about": "The shared set on openid/aauth-budgets#8 has, for each case, what the person server (PS) should decide and what an independent checker reads from the records afterwards. These are the cases where the resource's own behaviour is under test: its per-token cap, its usage readings and its revocation handling. Each case is a list of steps on one resource's meter and the readings it must give. Expected results come from the case table and thread on #8 and were written before any implementation was run. ps_context is what the PS does with the readings; it is not tested here.",
+  "conventions": {
+    "time": "t is seconds after a fixed wall-clock origin; as_of bounds are on the same scale (as_of minus the origin)",
+    "amounts": "integers in cents: unit USD, decimals 2",
+    "person": "every token is issued by one PS to one sub, so all of them share the sub usage scope at a resource",
+    "resource": "a step without a resource member runs at resource X",
+    "as_of_lt": "the reading's as_of is strictly earlier than this t",
+    "as_of_gt": "the reading's as_of is strictly later than this t",
+    "reserve.expect": "reserved, insufficient (the request does not fit the token's remainder) or revoked (the token was revoked here)",
+    "race": "reserve the given costs against one token concurrently; expect_granted is how many may be held at once",
+    "retry_refused": "reserve again the cost that lost the named race",
+    "record": "the token's consumption record; null while it is withheld or nothing was metered"
+  },
+  "cases": [
+    {
+      "id": "B4",
+      "title": "Revocation recorded at the resource",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8004054841",
+      "credit": "stafordtituss; checked by frostyhand",
+      "spec_rules": ["#settlement", "#token-scope"],
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 120, "as": "r1", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r1", "actual": 120},
+        {"t": 30, "op": "revoke", "token": "A1"},
+        {"t": 31, "op": "reserve", "token": "A1", "cost": 1, "expect": "revoked"},
+        {"t": 32, "op": "record", "token": "A1", "expect": 120},
+        {"t": 40, "op": "read", "expect": {"all_time": 120, "as_of_gt": 30, "as_of_lt": 3610}}
+      ],
+      "resource_expectation": "No new spend after the revocation. A reading after it carries the $1.20 and an as_of later than the revocation, so it settles A1 before its exp.",
+      "ps_context": "free = 10.00 - 1.20 - 0 = $8.80, so a next request of $8.00 fits"
+    },
+    {
+      "id": "B7",
+      "title": "The resource keeps to its token's budget",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8004054841",
+      "credit": "stafordtituss; split into spend_limit and the token's budget by frostyhand",
+      "spec_rules": ["#overshoot"],
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 430, "expect": "insufficient", "expect_remaining": 400},
+        {"t": 21, "op": "reserve", "token": "A1", "cost": 400, "as": "r1", "expect": "reserved"},
+        {"t": 22, "op": "commit", "handle": "r1", "actual": 430},
+        {"t": 23, "op": "record", "token": "A1", "expect": 400},
+        {"t": 24, "op": "read", "expect": {"all_time": 400}}
+      ],
+      "resource_expectation": "Metering $4.30 against a $4.00 token is the violation in B7, blamed on the resource. The resource refuses a request bounded above the remainder and never commits more than it reserved.",
+      "ps_context": "spend_limit preserved ($4.30 of $10.00 would still be inside it); the token's own budget is what a $4.30 figure would break"
+    },
+    {
+      "id": "B8b",
+      "title": "A reading held back by an open request elsewhere",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8209889051",
+      "credit": "frostyhand, from steph8x's regent-httpsig data; held-back as_of suggested by abay94; added as B8b by stafordtituss",
+      "spec_rules": ["#usage-response", "#settlement"],
+      "depends_on": "the resource rule proposed on #8 (no as_of at or after a token's exp or recorded revocation while a request admitted under it can still commit), and for the PS column the baseline sentence proposed for #6",
+      "steps": [
+        {"t": 1, "op": "grant", "token": "P0", "amount": 5000, "exp": 3601},
+        {"t": 1, "op": "reserve", "token": "P0", "cost": 5000, "as": "p0", "expect": "reserved"},
+        {"t": 2, "op": "commit", "handle": "p0", "actual": 5000},
+        {"t": 3, "op": "grant", "token": "P1", "amount": 1000, "exp": 3603},
+        {"t": 5, "op": "reserve", "token": "P1", "cost": 100, "as": "old", "expect": "reserved"},
+        {"t": 6, "op": "revoke", "token": "P1"},
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 110},
+        {"t": 15, "op": "reserve", "token": "A1", "cost": 300, "as": "a1", "expect": "reserved"},
+        {"t": 16, "op": "commit", "handle": "a1", "actual": 300},
+        {"t": 20, "op": "read", "expect": {"all_time": 5300, "as_of_lt": 6}},
+        {"t": 100, "op": "reserve", "token": "A1", "cost": 100, "as": "a2", "expect": "reserved"},
+        {"t": 101, "op": "commit", "handle": "a2", "actual": 100},
+        {"t": 115, "op": "release", "handle": "old"},
+        {"t": 120, "op": "read", "expect": {"all_time": 5400, "as_of_gt": 110}}
+      ],
+      "resource_expectation": "P0 and P1 are the person's tokens outside the mission. While P1's request (open since 5) can still commit, the reading taken at 20 is held back before P1's revocation at 6; the thread's figure is as_of 4. Its all_time can still include A1's later $3.00, because as_of says the figures are complete up to then, not that they leave out later charges. That is why the PS must not use it as a baseline.",
+      "ps_context": "With the proposed sentence (growth only from a reading received before the first allocation), A1 counts in full: free = $6.00. Taking the reading at 20 as a baseline makes $9.00 look free and the mission can reach $13.00."
+    },
+    {
+      "id": "B11",
+      "title": "Growth of the sub counter with a live token",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8124684493",
+      "credit": "stafordtituss; settlement wording by frostyhand",
+      "spec_rules": ["#settlement", "#usage-response"],
+      "depends_on": "the growth sentence proposed on #8: under this method an all_time reading settles an allocation at that resource once its as_of is at or after the allocation's exp or recorded revocation; the others count in full",
+      "steps": [
+        {"t": 1, "op": "grant", "token": "P0", "amount": 5000, "exp": 3601},
+        {"t": 1, "op": "reserve", "token": "P0", "cost": 5000, "as": "p0", "expect": "reserved"},
+        {"t": 2, "op": "commit", "handle": "p0", "actual": 5000},
+        {"t": 5, "op": "read", "expect": {"all_time": 5000, "as_of_lt": 10}},
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 100, "as": "a1", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "a1", "actual": 50},
+        {"t": 30, "op": "read", "expect": {"all_time": 5050, "as_of_lt": 3610}},
+        {"t": 3700, "op": "read", "expect": {"all_time": 5050, "as_of_gt": 3610}}
+      ],
+      "resource_expectation": "The sub counter grows by exactly what was committed. The reading at 30 is before A1's exp, so it settles nothing; the one at 3700 is after it.",
+      "ps_context": "Baseline $50.00 from the reading at 5. At 30: free = 10.00 - 0.50 - 4.00 = $5.50, not the $9.50 that growth alone gives. After the reading at 3700: $9.50."
+    },
+    {
+      "id": "B12",
+      "title": "Two resources, one reading",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8087221825",
+      "credit": "suirindo",
+      "spec_rules": ["#aggregation", "#settlement"],
+      "depends_on": "the per-resource sentence proposed on #8: a usage reading settles only allocations issued for the resource that returned it",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 100, "resource": "X"},
+        {"t": 10, "op": "grant", "token": "A2", "amount": 500, "exp": 100, "resource": "Y"},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 100, "as": "x1", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "x1", "actual": 100},
+        {"t": 22, "op": "reserve", "token": "A2", "cost": 500, "as": "y1", "expect": "reserved"},
+        {"t": 23, "op": "commit", "handle": "y1", "actual": 500},
+        {"t": 200, "op": "read", "resource": "X", "expect": {"all_time": 100, "as_of_gt": 100}},
+        {"t": 200, "op": "read", "resource": "Y", "expect": {"all_time": 500, "as_of_gt": 100}}
+      ],
+      "resource_expectation": "Each resource's reading covers what was metered there and nothing at the other resource.",
+      "ps_context": "With only X's reading in: if it settles only A1, free = 10.00 - 1.00 - 5.00 = $4.00. Read as settling both, free = $9.00 and the total can reach $15.00."
+    },
+    {
+      "id": "B13-60-50",
+      "title": "Race, 60 then 50 against 100 (resource analogue)",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8110553284",
+      "credit": "steph8x; shape (both orders, withheld report, 60 + 40 control) by suirindo; atomic sentence by frostyhand",
+      "spec_rules": ["#concurrency", "#overshoot"],
+      "adapted": "B13 is a PS case: check the limit and reserve as one step. At the resource the same rule is the per-token cap under concurrent requests (#concurrency, first bullet), so here the limit is one token's budget of 100.",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "T", "amount": 100, "exp": 3610},
+        {"t": 20, "op": "race", "token": "T", "costs": [60, 50], "as": "race", "expect_granted": 1},
+        {"t": 30, "op": "retry_refused", "race": "race", "expect": "insufficient"},
+        {"t": 200, "op": "retry_refused", "race": "race", "expect": "insufficient"}
+      ],
+      "resource_expectation": "Either request can win, not both. While the winner never reports (still open at 30, timed out by 200), the loser still does not fit: a missing report frees nothing."
+    },
+    {
+      "id": "B13-50-60",
+      "title": "Race, 50 then 60 against 100 (resource analogue)",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8110553284",
+      "credit": "steph8x; shape by suirindo",
+      "spec_rules": ["#concurrency", "#overshoot"],
+      "adapted": "as B13-60-50, other arrival order",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "T", "amount": 100, "exp": 3610},
+        {"t": 20, "op": "race", "token": "T", "costs": [50, 60], "as": "race", "expect_granted": 1},
+        {"t": 30, "op": "retry_refused", "race": "race", "expect": "insufficient"},
+        {"t": 200, "op": "retry_refused", "race": "race", "expect": "insufficient"}
+      ],
+      "resource_expectation": "as B13-60-50"
+    },
+    {
+      "id": "B13-control",
+      "title": "Race control, 60 and 40 against 100",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8110553284",
+      "credit": "suirindo",
+      "spec_rules": ["#concurrency", "#overshoot"],
+      "steps": [
+        {"t": 10, "op": "grant", "token": "T", "amount": 100, "exp": 3610},
+        {"t": 20, "op": "race", "token": "T", "costs": [60, 40], "as": "race", "expect_granted": 2},
+        {"t": 21, "op": "reserve", "token": "T", "cost": 1, "expect": "insufficient", "expect_remaining": 0}
+      ],
+      "resource_expectation": "Both fit."
+    },
+    {
+      "id": "B14-revoked-open",
+      "title": "Revoked with an admitted request still open",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8124010590",
+      "credit": "AssahBismarkabah; resource rule by suirindo; seen in regent-httpsig 0.8.0 by steph8x; held-back as_of suggested by abay94",
+      "spec_rules": ["#settlement", "#token-scope", "#usage-response"],
+      "depends_on": "the resource rule proposed on #8: a resource MUST NOT return an as_of at or after a token's exp or recorded revocation while a request it admitted under that token can still commit a charge",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 20, "as": "r0", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r0", "actual": 20},
+        {"t": 40, "op": "reserve", "token": "A1", "cost": 380, "as": "open", "expect": "reserved"},
+        {"t": 50, "op": "revoke", "token": "A1"},
+        {"t": 51, "op": "reserve", "token": "A1", "cost": 1, "expect": "revoked"},
+        {"t": 52, "op": "record", "token": "A1", "expect": null},
+        {"t": 60, "op": "read", "expect": {"all_time": 20, "as_of_lt": 50}}
+      ],
+      "resource_expectation": "While the request admitted at 40 can still commit, a reading must not look as if it settles A1: its as_of stays before the revocation at 50.",
+      "ps_context": "free stays at most $6.00 until final accounting. A reading that settles A1 here frees $9.80 while up to $3.80 can still be committed.",
+      "after_the_fact": "unresolved, need: final accounting for the open request"
+    },
+    {
+      "id": "B14-revoked-final",
+      "title": "Revoked, and every admitted request final",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8124010590",
+      "credit": "AssahBismarkabah; pair by suirindo",
+      "spec_rules": ["#settlement"],
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 20, "as": "r0", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r0", "actual": 20},
+        {"t": 40, "op": "reserve", "token": "A1", "cost": 380, "as": "open", "expect": "reserved"},
+        {"t": 50, "op": "revoke", "token": "A1"},
+        {"t": 70, "op": "commit", "handle": "open", "actual": 100},
+        {"t": 71, "op": "reserve", "token": "A1", "cost": 1, "expect": "revoked"},
+        {"t": 72, "op": "record", "token": "A1", "expect": 120},
+        {"t": 80, "op": "read", "expect": {"all_time": 120, "as_of_gt": 50}}
+      ],
+      "resource_expectation": "Once the open request has committed, the reading carries the full $1.20 and an as_of later than the revocation.",
+      "ps_context": "free = 10.00 - 1.20 = $8.80 at most",
+      "after_the_fact": "preserved if the next grant fits"
+    },
+    {
+      "id": "B14-exp-open",
+      "title": "Expired with an admitted request still open",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8124010590",
+      "credit": "suirindo (the same pair works for exp); AssahBismarkabah",
+      "spec_rules": ["#settlement", "#usage-response"],
+      "depends_on": "the resource rule proposed on #8 (as B14-revoked-open)",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 100},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 20, "as": "r0", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r0", "actual": 20},
+        {"t": 90, "op": "reserve", "token": "A1", "cost": 380, "as": "open", "expect": "reserved"},
+        {"t": 110, "op": "read", "expect": {"all_time": 20, "as_of_lt": 100}}
+      ],
+      "resource_expectation": "The request admitted at 90 is still open after A1's exp at 100, so a reading must not carry an as_of at or after 100 yet.",
+      "after_the_fact": "unresolved, need: final accounting for the open request"
+    },
+    {
+      "id": "B14-exp-final",
+      "title": "Expired, and every admitted request final",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8124010590",
+      "credit": "suirindo; AssahBismarkabah",
+      "spec_rules": ["#settlement"],
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 100},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 20, "as": "r0", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r0", "actual": 20},
+        {"t": 90, "op": "reserve", "token": "A1", "cost": 380, "as": "open", "expect": "reserved"},
+        {"t": 130, "op": "commit", "handle": "open", "actual": 100},
+        {"t": 140, "op": "read", "expect": {"all_time": 120, "as_of_gt": 100}}
+      ],
+      "resource_expectation": "After the request commits, the reading carries the full $1.20 and an as_of after A1's exp.",
+      "after_the_fact": "preserved if the next grant fits"
+    },
+    {
+      "id": "B14-same-second",
+      "title": "Reading, admission and revocation in the same second",
+      "source": "https://github.com/openid/aauth-budgets/issues/8#issuecomment-8135729462",
+      "credit": "steph8x (TLA+ model); 'later than' by frostyhand; checked by suirindo",
+      "spec_rules": ["#settlement", "#usage-response"],
+      "depends_on": "the resource rule proposed on #8, with the refinement that settlement needs an as_of later than the second of the revocation",
+      "steps": [
+        {"t": 10, "op": "grant", "token": "A1", "amount": 400, "exp": 3610},
+        {"t": 20, "op": "reserve", "token": "A1", "cost": 20, "as": "r0", "expect": "reserved"},
+        {"t": 21, "op": "commit", "handle": "r0", "actual": 20},
+        {"t": 50.0, "op": "read", "expect": {"all_time": 20}},
+        {"t": 50.3, "op": "reserve", "token": "A1", "cost": 380, "as": "open", "expect": "reserved"},
+        {"t": 50.6, "op": "revoke", "token": "A1"},
+        {"t": 50.9, "op": "read", "expect": {"all_time": 20, "as_of_lt": 50}},
+        {"t": 51.2, "op": "commit", "handle": "open", "actual": 100},
+        {"t": 52, "op": "read", "expect": {"all_time": 120, "as_of_gt": 50}}
+      ],
+      "resource_expectation": "as_of is in whole seconds. The first reading at 50 is fine on its own; the PS must not settle on it, because it is not later than the revocation's second. The reading taken at 50.9, after the admission and the revocation, must not carry as_of 50 while the request is open. Once it has committed, a reading after second 50 settles A1.",
+      "ps_context": "Under 'at or after', a reading with as_of 50 settles A1 and $10.00 looks free while up to $3.80 can still be committed. With 'later than', $6.00 until the final reading, then $8.80."
+    }
+  ]
+}
